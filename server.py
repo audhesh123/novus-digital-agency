@@ -134,8 +134,10 @@ class NovusRequestHandler(http.server.SimpleHTTPRequestHandler):
         phone = data.get("phone_number") or data.get("phoneNumber") or "N/A"
         service = data.get("service_type") or data.get("serviceType") or "General Inquiry"
         budget = data.get("budget_range") or data.get("budgetRange") or "Flexible"
+        timeline = data.get("timeline") or "Within 1 month"
         contact_method = data.get("contact_method") or data.get("contactMethod") or "Email"
         project_desc = data.get("project_description") or data.get("projectDesc") or data.get("message") or ""
+        ref_code = data.get("ref_code") or f"NV-{datetime.datetime.now().strftime('%H%M%S')}"
 
         # Validation
         if not full_name or not email_address or "@" not in email_address:
@@ -146,12 +148,14 @@ class NovusRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         lead_record = {
             "timestamp": timestamp,
+            "ref_code": ref_code,
             "full_name": full_name,
             "email_address": email_address,
             "company_name": company,
             "phone_number": phone,
             "service_type": service,
             "budget_range": budget,
+            "timeline": timeline,
             "contact_method": contact_method,
             "project_description": project_desc,
             "recipient": recipient,
@@ -173,20 +177,27 @@ class NovusRequestHandler(http.server.SimpleHTTPRequestHandler):
         # 2. Append formatted email to outbox log
         email_log_entry = f"""
 ================================================================================
-TIME: {timestamp}
-TO: {recipient}
-REPLY-TO: {email_address} ({full_name})
-SUBJECT: [Free Quote Request] {full_name} - {service}
---------------------------------------------------------------------------------
-Client Name:        {full_name}
-Client Email:       {email_address}
-Company Name:       {company}
-Phone Number:       {phone}
-Service Requested:  {service}
-Estimated Budget:   {budget}
-Contact Method:     {contact_method}
+NEW CLIENT INQUIRY: {full_name}
+================================================================================
+DATE & TIME:        {timestamp}
+REFERENCE CODE:     #{ref_code}
 
-Project Goals & Description:
+CLIENT CONTACT DETAILS:
+--------------------------------------------------------------------------------
+• Full Name:        {full_name}
+• Email Address:    {email_address}
+• Phone / WhatsApp: {phone}
+• Company / Brand:  {company}
+
+PROJECT SPECIFICATIONS:
+--------------------------------------------------------------------------------
+• Service Needed:   {service}
+• Estimated Budget: {budget}
+• Target Timeline:  {timeline}
+• Preferred Contact:{contact_method}
+
+PROJECT DESCRIPTION & REQUIREMENTS:
+--------------------------------------------------------------------------------
 {project_desc}
 ================================================================================
 """
@@ -202,9 +213,11 @@ Project Goals & Description:
         if smtp_user and smtp_pass:
             try:
                 print(f"[SMTP DISPATCH] Connecting to {smtp_host}:{smtp_port} as {smtp_user}...")
+                company_label = f" ({company})" if company and company != "N/A" else ""
+                
                 msg = MIMEMultipart("alternative")
-                msg["Subject"] = f"[Free Quote Request] {full_name} - {service}"
-                msg["From"] = f"Novus Digital Quotes <{smtp_user}>"
+                msg["Subject"] = f"New Project Inquiry: {full_name}{company_label} — {service} [#{ref_code}]"
+                msg["From"] = f"Novus Digital <{smtp_user}>"
                 msg["To"] = recipient
                 msg["Reply-To"] = f"{full_name} <{email_address}>"
 
@@ -212,61 +225,114 @@ Project Goals & Description:
                 text_part = MIMEText(email_log_entry, "plain", "utf-8")
                 msg.attach(text_part)
 
-                # HTML Email with modern styling
+                # Modern Executive HTML Email
                 html_body = f"""
                 <!DOCTYPE html>
                 <html>
-                <head><meta charset="utf-8"></head>
-                <body style="margin: 0; padding: 25px; background-color: #0b1120; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #f8fafc;">
-                  <div style="max-width: 600px; margin: 0 auto; background: #131d33; border: 1px solid #1e293b; border-radius: 12px; overflow: hidden; box-shadow: 0 10px 30px rgba(0,0,0,0.6);">
-                    <div style="background: linear-gradient(135deg, #2563eb, #38bdf8); padding: 20px 25px;">
-                      <h2 style="margin: 0; color: #ffffff; font-size: 20px;">⚡ New Free Quote Request</h2>
-                      <p style="margin: 5px 0 0 0; color: rgba(255,255,255,0.85); font-size: 13px;">Received on {timestamp}</p>
-                    </div>
+                <head>
+                  <meta charset="utf-8">
+                  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                  <title>New Project Inquiry from {full_name}</title>
+                </head>
+                <body style="margin: 0; padding: 24px; background-color: #0b1120; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; line-height: 1.6;">
+                  <div style="max-width: 620px; margin: 0 auto; background: #131d33; border: 1px solid #1e293b; border-radius: 14px; overflow: hidden; box-shadow: 0 15px 35px rgba(0,0,0,0.6);">
                     
-                    <div style="padding: 25px;">
-                      <table style="width: 100%; border-collapse: collapse; font-size: 14px; margin-bottom: 20px;">
-                        <tr style="border-bottom: 1px solid #1e293b;">
-                          <td style="padding: 10px 0; color: #94a3b8; width: 140px;">Client Name:</td>
-                          <td style="padding: 10px 0; color: #ffffff; font-weight: 600;">{full_name}</td>
-                        </tr>
-                        <tr style="border-bottom: 1px solid #1e293b;">
-                          <td style="padding: 10px 0; color: #94a3b8;">Client Email:</td>
-                          <td style="padding: 10px 0;"><a href="mailto:{email_address}" style="color: #38bdf8; text-decoration: none; font-weight: 600;">{email_address}</a></td>
-                        </tr>
-                        <tr style="border-bottom: 1px solid #1e293b;">
-                          <td style="padding: 10px 0; color: #94a3b8;">Company:</td>
-                          <td style="padding: 10px 0; color: #ffffff;">{company}</td>
-                        </tr>
-                        <tr style="border-bottom: 1px solid #1e293b;">
-                          <td style="padding: 10px 0; color: #94a3b8;">Phone / WhatsApp:</td>
-                          <td style="padding: 10px 0; color: #ffffff;">{phone}</td>
-                        </tr>
-                        <tr style="border-bottom: 1px solid #1e293b;">
-                          <td style="padding: 10px 0; color: #94a3b8;">Service Requested:</td>
-                          <td style="padding: 10px 0; color: #34d399; font-weight: 600;">{service}</td>
-                        </tr>
-                        <tr style="border-bottom: 1px solid #1e293b;">
-                          <td style="padding: 10px 0; color: #94a3b8;">Estimated Budget:</td>
-                          <td style="padding: 10px 0; color: #ffffff;">{budget}</td>
-                        </tr>
-                        <tr>
-                          <td style="padding: 10px 0; color: #94a3b8;">Preferred Contact:</td>
-                          <td style="padding: 10px 0; color: #ffffff;">{contact_method}</td>
-                        </tr>
-                      </table>
+                    <!-- Top Header Banner -->
+                    <div style="background: linear-gradient(135deg, #2563eb 0%, #38bdf8 100%); padding: 24px 28px; text-align: left;">
+                      <div style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; color: rgba(255, 255, 255, 0.85); margin-bottom: 6px;">
+                        ⚡ NEW CLIENT INQUIRY &bull; #{ref_code}
+                      </div>
+                      <h1 style="margin: 0; color: #ffffff; font-size: 24px; font-weight: 800; line-height: 1.2;">
+                        {full_name}
+                      </h1>
+                      <p style="margin: 6px 0 0 0; color: #e0f2fe; font-size: 14px; font-weight: 500;">
+                        {company if company != 'N/A' else 'Prospective Client'} &bull; {service}
+                      </p>
+                    </div>
 
-                      <div style="background: #0a0f1d; border-radius: 8px; border-left: 4px solid #2563eb; padding: 15px; margin-bottom: 25px;">
-                        <h4 style="margin: 0 0 8px 0; color: #38bdf8; font-size: 14px;">Project Description &amp; Requirements:</h4>
-                        <p style="margin: 0; color: #cbd5e1; font-size: 14px; line-height: 1.6; white-space: pre-wrap;">{project_desc}</p>
+                    <!-- Body Container -->
+                    <div style="padding: 28px;">
+
+                      <!-- Client Details Box -->
+                      <div style="background: rgba(15, 23, 42, 0.6); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; padding: 18px 20px; margin-bottom: 24px;">
+                        <h3 style="margin: 0 0 14px 0; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #38bdf8;">
+                          👤 Client Contact Information
+                        </h3>
+                        <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
+                          <tr>
+                            <td style="padding: 6px 0; color: #94a3b8; width: 140px; font-weight: 500;">Client Name:</td>
+                            <td style="padding: 6px 0; color: #ffffff; font-weight: 700; font-size: 15px;">{full_name}</td>
+                          </tr>
+                          <tr>
+                            <td style="padding: 6px 0; color: #94a3b8; font-weight: 500;">Email Address:</td>
+                            <td style="padding: 6px 0;">
+                              <a href="mailto:{email_address}" style="color: #38bdf8; text-decoration: none; font-weight: 600;">{email_address}</a>
+                            </td>
+                          </tr>
+                          <tr>
+                            <td style="padding: 6px 0; color: #94a3b8; font-weight: 500;">Phone / WhatsApp:</td>
+                            <td style="padding: 6px 0; color: #ffffff;">{phone}</td>
+                          </tr>
+                          <tr>
+                            <td style="padding: 6px 0; color: #94a3b8; font-weight: 500;">Company / Brand:</td>
+                            <td style="padding: 6px 0; color: #ffffff;">{company}</td>
+                          </tr>
+                        </table>
                       </div>
 
-                      <div style="text-align: center;">
-                        <a href="mailto:{email_address}?subject=Re:%20Your%20Novus%20Digital%20Quote%20Request%20-%20{urllib.parse.quote(service)}" style="display: inline-block; padding: 12px 24px; background: #2563eb; color: #ffffff; text-decoration: none; border-radius: 6px; font-weight: 600; font-size: 14px;">
-                          ✉️ Click Here to Reply to {full_name}
+                      <!-- Project Specifications Box -->
+                      <div style="background: rgba(15, 23, 42, 0.6); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; padding: 18px 20px; margin-bottom: 24px;">
+                        <h3 style="margin: 0 0 14px 0; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #38bdf8;">
+                          📋 Project Specifications
+                        </h3>
+                        <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
+                          <tr>
+                            <td style="padding: 6px 0; color: #94a3b8; width: 140px; font-weight: 500;">Service Needed:</td>
+                            <td style="padding: 6px 0;">
+                              <span style="background: rgba(56, 189, 248, 0.15); color: #38bdf8; padding: 4px 10px; border-radius: 6px; font-weight: 600; font-size: 13px; border: 1px solid rgba(56, 189, 248, 0.3);">
+                                {service}
+                              </span>
+                            </td>
+                          </tr>
+                          <tr>
+                            <td style="padding: 6px 0; color: #94a3b8; font-weight: 500;">Estimated Budget:</td>
+                            <td style="padding: 6px 0; color: #34d399; font-weight: 700; font-size: 15px;">{budget}</td>
+                          </tr>
+                          <tr>
+                            <td style="padding: 6px 0; color: #94a3b8; font-weight: 500;">Desired Timeline:</td>
+                            <td style="padding: 6px 0; color: #ffffff;">{timeline}</td>
+                          </tr>
+                          <tr>
+                            <td style="padding: 6px 0; color: #94a3b8; font-weight: 500;">Preferred Contact:</td>
+                            <td style="padding: 6px 0; color: #ffffff;">{contact_method}</td>
+                          </tr>
+                        </table>
+                      </div>
+
+                      <!-- Project Goals & Requirements Box -->
+                      <div style="background: #0a0f1d; border-radius: 10px; border: 1px solid #1e293b; border-left: 4px solid #2563eb; padding: 18px 20px; margin-bottom: 28px;">
+                        <h3 style="margin: 0 0 10px 0; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #94a3b8;">
+                          🎯 Project Description &amp; Requirements
+                        </h3>
+                        <div style="color: #f1f5f9; font-size: 14.5px; line-height: 1.7; white-space: pre-wrap; font-family: inherit;">
+{project_desc}
+                        </div>
+                      </div>
+
+                      <!-- Action Buttons -->
+                      <div style="text-align: center; padding-top: 5px;">
+                        <a href="mailto:{email_address}?subject=Re:%20Novus%20Digital%20Quote%20Request%20-%20{urllib.parse.quote(service)}" style="display: inline-block; padding: 13px 26px; background: linear-gradient(135deg, #2563eb, #38bdf8); color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 700; font-size: 14px; box-shadow: 0 4px 15px rgba(37, 99, 235, 0.4);">
+                          ✉️ Click to Reply to {full_name}
                         </a>
                       </div>
+
                     </div>
+
+                    <!-- Footer -->
+                    <div style="background: #0a0f1d; border-top: 1px solid #1e293b; padding: 16px 28px; font-size: 12px; color: #64748b; text-align: center;">
+                      Transmitted securely to {recipient} &bull; Novus Digital Web Application &bull; {timestamp}
+                    </div>
+
                   </div>
                 </body>
                 </html>

@@ -395,39 +395,37 @@ document.addEventListener('DOMContentLoaded', () => {
     projectDescription = ''
   }) {
     // 1. Generate unique reference ID and timestamp for every submission
-    // Unique subjects prevent Gmail from collapsing multiple submissions into a single thread!
     const refCode = 'NV-' + Math.floor(1000 + Math.random() * 9000);
     const now = new Date();
     const timeFormatted = now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
     const dateFormatted = now.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-    const emailSubject = `[Novus Quote #${refCode}] ${fullName} - ${serviceType} (${timeFormatted})`;
+    const emailSubject = `New Project Inquiry from ${fullName} (${serviceType}) - #${refCode}`;
 
     const emailBody = 
-`Hello Novus Digital Team,
+`======================================================================
+NEW CLIENT INQUIRY: ${fullName}
+======================================================================
+Reference ID:       #${refCode}
+Submitted On:       ${dateFormatted} at ${timeFormatted}
 
-I would like to request a free quote and consultation for my project.
-
---- REFERENCE & SUBMISSION TIME ---
-• Reference Code:     #${refCode}
-• Date & Time:        ${dateFormatted} at ${timeFormatted}
-
---- CLIENT & PROJECT DETAILS ---
+CLIENT DETAILS:
+----------------------------------------------------------------------
 • Client Name:        ${fullName}
 • Email Address:      ${emailAddress}
-• Company / Brand:    ${companyName}
 • Phone / WhatsApp:   ${phoneNumber}
+• Company / Brand:    ${companyName}
+
+PROJECT SPECIFICATIONS:
+----------------------------------------------------------------------
 • Service Requested:  ${serviceType}
 • Estimated Budget:   ${budgetRange}
 • Expected Timeline:  ${timeline}
 • Preferred Contact:  ${contactMethod}
 
---- PROJECT GOALS & SPECIFICATIONS ---
+PROJECT DESCRIPTION & GOALS:
+----------------------------------------------------------------------
 ${projectDescription}
-
-Looking forward to your cost breakdown, proposed architecture, and delivery schedule.
-
-Best regards,
-${fullName}`;
+======================================================================`;
 
     // 2. Prepare mailto URI
     const mailtoUrl = `mailto:${RECIPIENT_EMAIL}?subject=${encodeURIComponent(emailSubject)}&body=${encodeURIComponent(emailBody)}`;
@@ -444,25 +442,26 @@ ${fullName}`;
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({
-            _subject: emailSubject,
+            _subject: `New Inquiry from ${fullName} (${serviceType})`,
             _replyto: emailAddress,
-            'Reference Code': refCode,
-            'Submitted At': `${dateFormatted} at ${timeFormatted}`,
-            'Full Name': fullName,
+            name: fullName,
+            'Client Full Name': fullName,
             'Email Address': emailAddress,
-            'Company': companyName,
-            'Phone Number': phoneNumber,
-            'Service Type': serviceType,
-            'Budget Range': budgetRange,
-            'Timeline': timeline,
-            'Preferred Contact': contactMethod,
-            'Project Description': projectDescription
+            'Phone / WhatsApp': phoneNumber,
+            'Company / Brand': companyName,
+            'Service Requested': serviceType,
+            'Estimated Budget': budgetRange,
+            'Desired Timeline': timeline,
+            'Preferred Contact Method': contactMethod,
+            'Project Description & Goals': projectDescription,
+            'Reference Code': `#${refCode}`,
+            'Submission Date & Time': `${dateFormatted} at ${timeFormatted}`
           })
         });
 
         if (fsRes.ok) {
           serverSuccess = true;
-          serverMessage = `Inquiry #${refCode} dispatched to ${RECIPIENT_EMAIL}`;
+          serverMessage = `Inquiry #${refCode} from ${fullName} dispatched to ${RECIPIENT_EMAIL}`;
         } else {
           const errData = await fsRes.json().catch(() => ({}));
           console.warn('Formspree response not ok:', fsRes.status, errData);
