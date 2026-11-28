@@ -19,6 +19,7 @@ from email.mime.multipart import MIMEMultipart
 PORT = 8080
 DIRECTORY = os.path.dirname(os.path.abspath(__file__))
 LEADS_FILE = os.path.join(DIRECTORY, "leads.json")
+TESTIMONIALS_FILE = os.path.join(DIRECTORY, "testimonials.json")
 OUTBOX_LOG = os.path.join(DIRECTORY, "leads_outbox.log")
 ENV_FILE = os.path.join(DIRECTORY, ".env")
 
@@ -38,6 +39,7 @@ def load_env():
     return env
 
 env_config = load_env()
+PORT = int(os.environ.get("PORT") or env_config.get("PORT") or 8080)
 RECIPIENT_EMAIL = env_config.get("RECIPIENT_EMAIL") or os.environ.get("RECIPIENT_EMAIL", "audhesh123@gmail.com")
 SMTP_HOST = env_config.get("SMTP_HOST") or os.environ.get("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(env_config.get("SMTP_PORT") or os.environ.get("SMTP_PORT", 587))
@@ -49,20 +51,22 @@ class NovusRequestHandler(http.server.SimpleHTTPRequestHandler):
         super().__init__(*args, directory=DIRECTORY, **kwargs)
 
     def do_GET(self):
-        # Automatically redirect any contact request missing v=fresh
         parsed_url = urllib.parse.urlparse(self.path)
-        if parsed_url.path in ["/contact.html", "/contact", "/contact/"]:
-            query_params = urllib.parse.parse_qs(parsed_url.query)
-            if "v" not in query_params or query_params["v"][0] != "fresh":
-                query_params["v"] = ["fresh"]
-                new_query = urllib.parse.urlencode(query_params, doseq=True)
-                new_path = f"/contact.html?{new_query}"
-                self.send_response(302)
-                self.send_header("Location", new_path)
-                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-                self.send_header("Clear-Site-Data", '"cache"')
-                self.end_headers()
-                return
+        if parsed_url.path == "/api/testimonials":
+            self.handle_get_testimonials()
+            return
+        if parsed_url.path == "/api/leads":
+            self.handle_get_leads()
+            return
+
+        # Support clean extension-less URLs (e.g. /services -> /services.html)
+        clean_path = parsed_url.path.strip("/")
+        if clean_path:
+            target_html = os.path.join(DIRECTORY, f"{clean_path}.html")
+            if os.path.isfile(target_html):
+                self.path = f"/{clean_path}.html"
+                if parsed_url.query:
+                    self.path += f"?{parsed_url.query}"
         return super().do_GET()
 
     def end_headers(self):
@@ -75,13 +79,25 @@ class NovusRequestHandler(http.server.SimpleHTTPRequestHandler):
         # Enable CORS for local testing
         self.send_response(200)
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Requested-With")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Requested-With, Authorization, X-Admin-Password")
         self.end_headers()
 
     def do_POST(self):
-        if self.path in ["/api/send-quote", "/api/quote", "/send-email"]:
+        parsed_url = urllib.parse.urlparse(self.path)
+        if parsed_url.path in ["/api/send-quote", "/api/quote", "/send-email"]:
             self.handle_quote_submission()
+        elif parsed_url.path == "/api/testimonials":
+            self.handle_add_testimonial()
+        elif parsed_url.path in ["/api/testimonials/delete", "/api/delete-testimonial"]:
+            self.handle_delete_testimonial()
+        else:
+            self.send_error(404, "Endpoint Not Found")
+
+    def do_DELETE(self):
+        parsed_url = urllib.parse.urlparse(self.path)
+        if parsed_url.path.startswith("/api/testimonials"):
+            self.handle_delete_testimonial()
         else:
             self.send_error(404, "Endpoint Not Found")
 
@@ -304,13 +320,141 @@ Project Goals & Description:
         self.end_headers()
         self.wfile.write(encoded)
 
+    def handle_get_testimonials(self):
+        testimonials = []
+        if os.path.exists(TESTIMONIALS_FILE):
+            try:
+                with open(TESTIMONIALS_FILE, "r", encoding="utf-8") as f:
+                    testimonials = json.load(f)
+            except Exception as e:
+                print(f"Error reading testimonials: {e}")
+        self.send_json_response(True, "Testimonials retrieved", 200, {"testimonials": testimonials})
+
+    def handle_add_testimonial(self):
+        content_length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(content_length)
+        data = {}
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except Exception:
+            parsed = urllib.parse.parse_qs(body.decode("utf-8", errors="replace"))
+            for k, v in parsed.items():
+                data[k] = v[0] if len(v) == 1 else v
+
+        client_name = data.get("client_name") or data.get("clientName") or ""
+        role = data.get("role") or ""
+        company = data.get("company") or ""
+        quote = data.get("quote") or data.get("review") or data.get("message") or ""
+        service_type = data.get("service_type") or data.get("serviceType") or "Website Development"
+        rating = int(data.get("rating") or 5)
+        avatar_initials = data.get("avatar_initials") or "".join([w[0].upper() for w in client_name.split()][:2]) or "CL"
+
+        if not client_name or not quote:
+            self.send_json_response(False, "Client name and testimonial quote are required.", 400)
+            return
+
+        testimonials = []
+        if os.path.exists(TESTIMONIALS_FILE):
+            try:
+                with open(TESTIMONIALS_FILE, "r", encoding="utf-8") as f:
+                    testimonials = json.load(f)
+            except Exception:
+                testimonials = []
+
+        new_record = {
+            "id": f"t-{int(datetime.datetime.now().timestamp() * 1000)}",
+            "client_name": client_name.strip(),
+            "role": role.strip(),
+            "company": company.strip(),
+            "service_type": service_type.strip(),
+            "rating": rating,
+            "quote": quote.strip(),
+            "avatar_initials": avatar_initials.strip(),
+            "date": datetime.datetime.now().strftime("%Y-%m-%d"),
+            "verified": True
+        }
+
+        # Newest first
+        testimonials.insert(0, new_record)
+        with open(TESTIMONIALS_FILE, "w", encoding="utf-8") as f:
+            json.dump(testimonials, f, indent=2)
+
+        print(f"\n[TESTIMONIAL ADDED] From: {client_name} ({company}) - {rating} Stars")
+        self.send_json_response(True, "Testimonial published successfully!", 200, {"testimonial": new_record, "testimonials": testimonials})
+
+    def handle_delete_testimonial(self):
+        parsed_url = urllib.parse.urlparse(self.path)
+        query_params = urllib.parse.parse_qs(parsed_url.query)
+        testimonial_id = query_params.get("id", [""])[0]
+
+        if not testimonial_id:
+            content_length = int(self.headers.get("Content-Length", 0))
+            if content_length > 0:
+                try:
+                    body_json = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                    testimonial_id = body_json.get("id", "")
+                except Exception:
+                    pass
+
+        if not testimonial_id:
+            self.send_json_response(False, "Testimonial ID required for deletion.", 400)
+            return
+
+        testimonials = []
+        if os.path.exists(TESTIMONIALS_FILE):
+            try:
+                with open(TESTIMONIALS_FILE, "r", encoding="utf-8") as f:
+                    testimonials = json.load(f)
+            except Exception:
+                testimonials = []
+
+        initial_len = len(testimonials)
+        testimonials = [t for t in testimonials if str(t.get("id")) != str(testimonial_id)]
+
+        if len(testimonials) < initial_len:
+            with open(TESTIMONIALS_FILE, "w", encoding="utf-8") as f:
+                json.dump(testimonials, f, indent=2)
+            print(f"\n[TESTIMONIAL DELETED] ID: {testimonial_id}")
+            self.send_json_response(True, "Testimonial removed successfully.", 200, {"testimonials": testimonials})
+        else:
+            self.send_json_response(False, "Testimonial not found.", 404)
+
+    def handle_get_leads(self):
+        leads = []
+        if os.path.exists(LEADS_FILE):
+            try:
+                with open(LEADS_FILE, "r", encoding="utf-8") as f:
+                    leads = json.load(f)
+            except Exception:
+                leads = []
+        self.send_json_response(True, "Leads retrieved", 200, {"leads": leads})
+
 def run():
     socketserver.TCPServer.allow_reuse_address = True
-    with http.server.ThreadingHTTPServer(("", PORT), NovusRequestHandler) as httpd:
+    port = PORT
+    max_retries = 10
+    httpd = None
+
+    for attempt in range(max_retries):
+        try:
+            httpd = http.server.ThreadingHTTPServer(("", port), NovusRequestHandler)
+            break
+        except OSError as e:
+            if e.errno == 48:  # Address already in use
+                print(f"⚠️ Port {port} is busy. Trying {port + 1}...")
+                port += 1
+            else:
+                raise e
+
+    if not httpd:
+        print(f"❌ Failed to bind to any port between {PORT} and {port}.")
+        sys.exit(1)
+
+    with httpd:
         print(f"============================================================")
-        print(f"🚀 Novus Digital Server with Live Email API running at:")
-        print(f"   Website:    http://localhost:{PORT}")
-        print(f"   Quote API:  http://localhost:{PORT}/api/send-quote")
+        print(f"🚀 Novus Digital Modern Server running at:")
+        print(f"   Website:    http://localhost:{port}")
+        print(f"   Quote API:  http://localhost:{port}/api/send-quote")
         print(f"   Recipient:  {RECIPIENT_EMAIL}")
         print(f"   Outbox Log: {OUTBOX_LOG}")
         if GMAIL_APP_PASSWORD:

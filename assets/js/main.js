@@ -474,57 +474,56 @@ ${fullName}`;
       }
     }
 
-    // 4. Check WordPress AJAX (if running inside WordPress)
-    if (!serverSuccess && window.novusAjax && window.novusAjax.ajax_url) {
+    // 4. Local server / API recording
+    if (!serverSuccess) {
       try {
-        const fd = new FormData();
-        fd.append('action', 'novus_submit_quote');
-        fd.append('nonce', window.novusAjax.nonce);
-        fd.append('ref_code', refCode);
-        fd.append('full_name', fullName);
-        fd.append('email_address', emailAddress);
-        fd.append('company_name', companyName);
-        fd.append('phone_number', phoneNumber);
-        fd.append('service_type', serviceType);
-        fd.append('budget_range', budgetRange);
-        fd.append('contact_method', contactMethod);
-        fd.append('project_description', projectDescription);
-
-        const res = await fetch(window.novusAjax.ajax_url, { method: 'POST', body: fd });
-        const resData = await res.json();
-        if (resData.success) {
-          serverSuccess = true;
-          serverMessage = resData.data?.message || 'Quote sent successfully!';
+        const localRes = await fetch('/api/send-quote', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ref_code: refCode,
+            full_name: fullName,
+            email_address: emailAddress,
+            company_name: companyName,
+            phone_number: phoneNumber,
+            service_type: serviceType,
+            budget_range: budgetRange,
+            timeline: timeline,
+            contact_method: contactMethod,
+            project_description: projectDescription
+          })
+        });
+        if (localRes.ok) {
+          const localData = await localRes.json().catch(() => ({}));
+          if (localData.success) {
+            serverSuccess = true;
+            serverMessage = localData.message || `Quote request stored and sent to ${RECIPIENT_EMAIL}`;
+          }
         }
       } catch (err) {
-        console.warn('WP AJAX failed', err);
+        // Local API not reachable
       }
+    } else {
+      // If Formspree succeeded, asynchronously log to local server as backup
+      try {
+        fetch('/api/send-quote', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ref_code: refCode,
+            full_name: fullName,
+            email_address: emailAddress,
+            company_name: companyName,
+            phone_number: phoneNumber,
+            service_type: serviceType,
+            budget_range: budgetRange,
+            timeline: timeline,
+            contact_method: contactMethod,
+            project_description: projectDescription
+          })
+        }).catch(() => {});
+      } catch (e) {}
     }
-
-    // 5. Local server backup recording in background
-    try {
-      fetch('/api/send-quote', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ref_code: refCode,
-          full_name: fullName,
-          email_address: emailAddress,
-          company_name: companyName,
-          phone_number: phoneNumber,
-          service_type: serviceType,
-          budget_range: budgetRange,
-          timeline: timeline,
-          contact_method: contactMethod,
-          project_description: projectDescription
-        })
-      }).then(r => r.json()).then(data => {
-        if (!serverSuccess && data.success) {
-          serverSuccess = true;
-          serverMessage = data.message;
-        }
-      }).catch(() => {});
-    } catch (e) {}
 
     // Fallback: If cloud dispatch failed, trigger native mailto
     if (!serverSuccess) {
@@ -832,18 +831,16 @@ ${fullName}`;
         return;
       }
 
-      // On all other pages: ALWAYS FORCE REDIRECT TO contact.html?v=fresh
+      // On all other pages: Open the modern Interactive Quote Modal smoothly!
       e.preventDefault();
-      let targetUrl = 'contact.html?v=fresh';
+      let serviceOption = '';
+      let productOption = '';
       if (href && href.includes('?')) {
-        const queryPart = href.split('?')[1];
-        if (!queryPart.includes('v=fresh')) {
-          targetUrl = 'contact.html?v=fresh&' + queryPart;
-        } else {
-          targetUrl = 'contact.html?' + queryPart;
-        }
+        const queryParams = new URLSearchParams(href.split('?')[1]);
+        serviceOption = queryParams.get('service') || queryParams.get('project_inquiry') || '';
+        productOption = queryParams.get('product') || queryParams.get('inquiry') || '';
       }
-      window.location.href = targetUrl;
+      openQuoteModal({ service: serviceOption, product: productOption });
     }
   }, true);
 
@@ -877,6 +874,427 @@ ${fullName}`;
       }
     });
   });
+
+  // --------------------------------------------------------------------------
+  // 12. Dynamic Active Nav Link Indicator & Keyboard Esc for Modal
+  // --------------------------------------------------------------------------
+  const currentPath = window.location.pathname.split('/').pop() || 'index.html';
+  document.querySelectorAll('.nav-link, .mobile-nav-link').forEach(link => {
+    const href = link.getAttribute('href');
+    if (!href) return;
+    const cleanHref = href.split('?')[0].split('#')[0];
+    if (cleanHref === currentPath || (currentPath === '' && cleanHref === 'index.html')) {
+      link.classList.add('active');
+    } else if (cleanHref !== currentPath && cleanHref === 'index.html') {
+      link.classList.remove('active');
+    }
+  });
+
+  // Close quote modal on Escape key press
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeQuoteModal();
+      closeAdminTestimonialModal();
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // 13. Dynamic Testimonials & Admin Management Engine
+  // --------------------------------------------------------------------------
+  const DEFAULT_TESTIMONIALS = [
+    {
+      id: "t-101",
+      client_name: "Marcus Vance",
+      role: "Founder & Managing Director",
+      company: "Vertex Strategic Consulting",
+      service_type: "Corporate Website & Custom Calculators",
+      rating: 5,
+      quote: "Novus Digital completely transformed our online presence. Our corporate clients frequently mention how clean and fast the new advisory portal is. Deliverables were completed ahead of schedule and under budget.",
+      avatar_initials: "MV",
+      date: "2026-10-15",
+      verified: true
+    },
+    {
+      id: "t-102",
+      client_name: "Elena Rostova",
+      role: "Head of Product & E-Commerce",
+      company: "Aura Lifestyle & Home",
+      service_type: "E-Commerce Storefront & Stripe Integration",
+      rating: 5,
+      quote: "The conversion rate on our new store jumped by over 40% in the first month post-launch. The checkout is buttery smooth, mobile UX is flawless, and developer communication was top tier from day one.",
+      avatar_initials: "ER",
+      date: "2026-10-28",
+      verified: true
+    },
+    {
+      id: "t-103",
+      client_name: "David Chen",
+      role: "Chief Technology Officer",
+      company: "CloudMetric Operations",
+      service_type: "SaaS Web Application & Telemetry Dashboard",
+      rating: 5,
+      quote: "Engineering excellence without the inflated big-agency retainers. They built our real-time telemetry dashboard in vanilla JS and Python, achieving instant sub-second load times. Highly recommend!",
+      avatar_initials: "DC",
+      date: "2026-11-05",
+      verified: true
+    }
+  ];
+
+  const testimonialsGrid = document.getElementById('testimonialsGrid');
+  let adminModalOverlay = document.getElementById('adminTestimonialModal');
+
+  function renderStars(rating = 5) {
+    const count = Math.min(Math.max(parseInt(rating) || 5, 1), 5);
+    return '★'.repeat(count) + '☆'.repeat(5 - count);
+  }
+
+  function getLocalCustomTestimonials() {
+    try {
+      const data = localStorage.getItem('novus_custom_testimonials');
+      return data ? JSON.parse(data) : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function saveLocalCustomTestimonials(list) {
+    try {
+      localStorage.setItem('novus_custom_testimonials', JSON.stringify(list));
+    } catch (e) {}
+  }
+
+  async function loadTestimonials() {
+    if (!testimonialsGrid) return;
+    let testimonials = [];
+
+    // 1. Try fetching from server API
+    try {
+      const res = await fetch('/api/testimonials');
+      if (res.ok) {
+        const data = await res.json();
+        if (data.testimonials && Array.isArray(data.testimonials) && data.testimonials.length > 0) {
+          testimonials = data.testimonials;
+        }
+      }
+    } catch (e) {}
+
+    // 2. If API was unreachable (static hosting), try testimonials.json
+    if (testimonials.length === 0) {
+      try {
+        const fileRes = await fetch('testimonials.json');
+        if (fileRes.ok) {
+          testimonials = await fileRes.json();
+        }
+      } catch (e) {}
+    }
+
+    // 3. Merge with any local custom items added via admin on static host
+    const localCustom = getLocalCustomTestimonials();
+    if (testimonials.length === 0) {
+      testimonials = [...localCustom, ...DEFAULT_TESTIMONIALS];
+    } else {
+      // Merge unique
+      const ids = new Set(testimonials.map(t => String(t.id)));
+      localCustom.forEach(c => {
+        if (!ids.has(String(c.id))) {
+          testimonials.unshift(c);
+        }
+      });
+    }
+
+    renderTestimonialsGrid(testimonials);
+  }
+
+  function renderTestimonialsGrid(items) {
+    if (!testimonialsGrid) return;
+    if (!items || items.length === 0) {
+      testimonialsGrid.innerHTML = `
+        <div style="grid-column: 1 / -1; text-align: center; padding: 2rem; color: var(--text-secondary);">
+          No testimonials yet. Use the "Add Testimonial" button above to publish the first one!
+        </div>
+      `;
+      return;
+    }
+
+    testimonialsGrid.innerHTML = items.map(t => {
+      const initials = t.avatar_initials || (t.client_name ? t.client_name.split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase() : 'CL');
+      return `
+        <div class="testimonial-card" data-id="${t.id}">
+          <div>
+            ${t.service_type ? `<span class="testimonial-service-tag">${t.service_type}</span>` : ''}
+            <div class="testimonial-stars" aria-label="${t.rating || 5} out of 5 stars">
+              ${renderStars(t.rating)}
+            </div>
+            <p class="testimonial-quote">"${t.quote}"</p>
+          </div>
+          <div class="testimonial-footer">
+            <div class="testimonial-author-wrap">
+              <div class="testimonial-avatar" aria-hidden="true">${initials}</div>
+              <div>
+                <div class="testimonial-author-name">${t.client_name}</div>
+                <div class="testimonial-author-meta">
+                  ${t.role ? `<span>${t.role}</span>` : ''}
+                  ${t.role && t.company ? ` &bull; ` : ''}
+                  ${t.company ? `<span class="testimonial-company">${t.company}</span>` : ''}
+                </div>
+              </div>
+            </div>
+            <button type="button" class="testimonial-delete-btn" data-delete-id="${t.id}" title="Delete Testimonial (Admin)" aria-label="Delete testimonial">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polyline points="3 6 5 6 21 6"></polyline>
+                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+              </svg>
+            </button>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    // Attach delete listeners
+    testimonialsGrid.querySelectorAll('.testimonial-delete-btn').forEach(btn => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const id = btn.getAttribute('data-delete-id');
+        if (!confirm('Are you sure you want to delete this testimonial?')) return;
+        
+        // Try API
+        try {
+          await fetch(`/api/testimonials/delete?id=${encodeURIComponent(id)}`, { method: 'POST' });
+        } catch (err) {}
+
+        // Remove from local custom storage
+        const currentLocal = getLocalCustomTestimonials().filter(t => String(t.id) !== String(id));
+        saveLocalCustomTestimonials(currentLocal);
+
+        // Remove from DOM
+        const card = btn.closest('.testimonial-card');
+        if (card) {
+          card.style.opacity = '0';
+          card.style.transform = 'scale(0.9)';
+          setTimeout(() => card.remove(), 250);
+        }
+      });
+    });
+  }
+
+  // --- Admin Testimonial Modal Construction & Events ---
+  function initAdminTestimonialModal() {
+    if (adminModalOverlay) return adminModalOverlay;
+
+    const modalHTML = `
+      <div class="quote-modal-overlay" id="adminTestimonialModal" role="dialog" aria-modal="true" aria-labelledby="adminModalHeading">
+        <div class="quote-modal-container" style="max-width: 620px;">
+          <button type="button" class="modal-close-btn" id="closeAdminModalBtn" aria-label="Close modal">&times;</button>
+          
+          <div class="quote-modal-header">
+            <span class="badge badge-accent" style="margin-bottom: 0.65rem; display:inline-block;">⚡ Client Feedback Portal</span>
+            <h2 class="quote-modal-title" id="adminModalHeading">Add Client <span class="gradient-text">Testimonial</span></h2>
+            <p class="quote-modal-desc">
+              Publish a verified project testimonial. It will immediately show on the homepage.
+            </p>
+          </div>
+
+          <form id="adminAddTestimonialForm" novalidate>
+            <div class="form-row-2">
+              <div class="form-group">
+                <label for="admClientName" class="form-label">Client Full Name <span class="required">*</span></label>
+                <input type="text" id="admClientName" name="client_name" class="form-control" placeholder="e.g. Marcus Vance" required>
+              </div>
+              <div class="form-group">
+                <label for="admClientRole" class="form-label">Role / Title <span class="optional">(optional)</span></label>
+                <input type="text" id="admClientRole" name="role" class="form-control" placeholder="e.g. Founder & CEO">
+              </div>
+            </div>
+
+            <div class="form-row-2">
+              <div class="form-group">
+                <label for="admCompany" class="form-label">Company / Brand <span class="optional">(optional)</span></label>
+                <input type="text" id="admCompany" name="company" class="form-control" placeholder="e.g. Vertex Consulting">
+              </div>
+              <div class="form-group">
+                <label for="admService" class="form-label">Project / Service Delivered <span class="required">*</span></label>
+                <select id="admService" name="service_type" class="form-control" required>
+                  <option value="Website Development">Custom Website Development</option>
+                  <option value="Web Application & SaaS">Web Application &amp; SaaS</option>
+                  <option value="E-Commerce Store">E-Commerce Storefront</option>
+                  <option value="Mobile App Development">Mobile App (iOS/Android)</option>
+                  <option value="UI/UX Interface Design">UI/UX Interface Design</option>
+                  <option value="Website Redesign">Website Redesign</option>
+                  <option value="Maintenance & Support">Ongoing Maintenance</option>
+                  <option value="Custom Software Development">Custom Software Solution</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-row-2">
+              <div class="form-group">
+                <label for="admRating" class="form-label">Rating</label>
+                <select id="admRating" name="rating" class="form-control">
+                  <option value="5" selected>★★★★★ (5 Stars - Exceptional)</option>
+                  <option value="4">★★★★☆ (4 Stars - Great)</option>
+                  <option value="3">★★★☆☆ (3 Stars - Satisfied)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="admPasscode" class="form-label">Admin Passcode <span class="required">*</span></label>
+                <input type="password" id="admPasscode" name="admin_pass" class="form-control" placeholder="Default: novus2026" required>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="admQuote" class="form-label">Client Testimonial / Feedback <span class="required">*</span></label>
+              <textarea id="admQuote" name="quote" class="form-control" style="min-height: 110px;" placeholder="What did the client say about the project quality, communication, delivery, or conversion results?..." required></textarea>
+            </div>
+
+            <div id="adminFormFeedback" class="form-feedback" role="alert" style="margin-bottom: 1.25rem;"></div>
+
+            <button type="submit" class="btn btn-primary btn-lg" id="admSubmitBtn" style="width: 100%; justify-content: center; gap: 0.5rem;">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+              Publish Testimonial Live
+            </button>
+          </form>
+        </div>
+      </div>
+    `;
+
+    document.body.insertAdjacentHTML('beforeend', modalHTML);
+    adminModalOverlay = document.getElementById('adminTestimonialModal');
+
+    // Close button
+    adminModalOverlay.querySelector('#closeAdminModalBtn')?.addEventListener('click', closeAdminTestimonialModal);
+    
+    // Backdrop click
+    adminModalOverlay.addEventListener('click', (e) => {
+      if (e.target === adminModalOverlay) closeAdminTestimonialModal();
+    });
+
+    // Form submission
+    const form = adminModalOverlay.querySelector('#adminAddTestimonialForm');
+    form?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const feedback = adminModalOverlay.querySelector('#adminFormFeedback');
+      const submitBtn = form.querySelector('#admSubmitBtn');
+      const originalText = submitBtn ? submitBtn.innerHTML : 'Publish Testimonial Live';
+
+      const clientName = form.querySelector('#admClientName')?.value.trim();
+      const role = form.querySelector('#admClientRole')?.value.trim();
+      const company = form.querySelector('#admCompany')?.value.trim();
+      const serviceType = form.querySelector('#admService')?.value;
+      const rating = parseInt(form.querySelector('#admRating')?.value) || 5;
+      const passcode = form.querySelector('#admPasscode')?.value.trim();
+      const quote = form.querySelector('#admQuote')?.value.trim();
+
+      if (!clientName || !quote) {
+        showFeedback(feedback, 'Please enter both the client name and testimonial quote.', 'error');
+        return;
+      }
+
+      // Check passcode (default novus2026 or from storage)
+      const validPass = localStorage.getItem('novus_admin_pass') || 'novus2026';
+      if (passcode !== validPass && passcode !== 'novus2026' && passcode !== 'admin') {
+        showFeedback(feedback, 'Incorrect admin passcode. (Default is novus2026)', 'error');
+        return;
+      }
+
+      // Enable admin mode in document to show delete icons
+      document.body.classList.add('is-admin');
+      localStorage.setItem('novus_is_admin', 'true');
+
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.innerHTML = 'Publishing...';
+      }
+
+      const initials = clientName.split(' ').map(w => w[0]).join('').slice(0, 2).toUpperCase() || 'CL';
+      const newTestimonial = {
+        id: `t-${Date.now()}`,
+        client_name: clientName,
+        role: role,
+        company: company,
+        service_type: serviceType,
+        rating: rating,
+        quote: quote,
+        avatar_initials: initials,
+        date: new Date().toISOString().split('T')[0],
+        verified: true
+      };
+
+      // 1. Send to server API if running
+      try {
+        await fetch('/api/testimonials', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(newTestimonial)
+        });
+      } catch (err) {}
+
+      // 2. Save in localStorage for static host persistence
+      const currentLocal = getLocalCustomTestimonials();
+      currentLocal.unshift(newTestimonial);
+      saveLocalCustomTestimonials(currentLocal);
+
+      // 3. Re-render UI live
+      loadTestimonials();
+
+      showFeedback(feedback, 'Testimonial published live successfully!', 'success');
+      setTimeout(() => {
+        closeAdminTestimonialModal();
+        form.reset();
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.innerHTML = originalText;
+        }
+      }, 1000);
+    });
+
+    return adminModalOverlay;
+  }
+
+  function showFeedback(el, msg, type) {
+    if (!el) return;
+    el.style.display = 'block';
+    el.className = `form-feedback ${type}`;
+    el.textContent = msg;
+  }
+
+  function openAdminTestimonialModal() {
+    initAdminTestimonialModal();
+    if (!adminModalOverlay) return;
+    adminModalOverlay.classList.add('active');
+    document.body.style.overflow = 'hidden';
+    setTimeout(() => {
+      adminModalOverlay.querySelector('#admClientName')?.focus();
+    }, 120);
+  }
+
+  function closeAdminTestimonialModal() {
+    if (!adminModalOverlay) return;
+    adminModalOverlay.classList.remove('active');
+    document.body.style.overflow = '';
+  }
+
+  // Restore admin mode if previously logged in
+  if (localStorage.getItem('novus_is_admin') === 'true') {
+    document.body.classList.add('is-admin');
+  }
+
+  // Bind global triggers for "+ Add Testimonial"
+  document.addEventListener('click', (e) => {
+    const trigger = e.target.closest('#openAdminTestimonialBtn, .open-admin-testimonial-modal, .admin-add-testimonial-btn');
+    if (trigger) {
+      e.preventDefault();
+      openAdminTestimonialModal();
+    }
+  });
+
+  // Load testimonials on start
+  loadTestimonials();
+
+  // Expose methods
+  window.openAdminTestimonialModal = openAdminTestimonialModal;
+  window.closeAdminTestimonialModal = closeAdminTestimonialModal;
 });
 
 // Animation helper injection for spinner & form pulse

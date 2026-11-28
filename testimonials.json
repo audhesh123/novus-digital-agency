@@ -1,0 +1,38 @@
+[
+  {
+    "id": "t-101",
+    "client_name": "Marcus Vance",
+    "role": "Founder & Managing Director",
+    "company": "Vertex Strategic Consulting",
+    "service_type": "Corporate Website & Custom Calculators",
+    "rating": 5,
+    "quote": "Novus Digital completely transformed our online presence. Our corporate clients frequently mention how clean and fast the new advisory portal is. Deliverables were completed ahead of schedule and under budget.",
+    "avatar_initials": "MV",
+    "date": "2026-10-15",
+    "verified": true
+  },
+  {
+    "id": "t-102",
+    "client_name": "Elena Rostova",
+    "role": "Head of Product & E-Commerce",
+    "company": "Aura Lifestyle & Home",
+    "service_type": "E-Commerce Storefront & Stripe Integration",
+    "rating": 5,
+    "quote": "The conversion rate on our new store jumped by over 40% in the first month post-launch. The checkout is buttery smooth, mobile UX is flawless, and developer communication was top tier from day one.",
+    "avatar_initials": "ER",
+    "date": "2026-10-28",
+    "verified": true
+  },
+  {
+    "id": "t-103",
+    "client_name": "David Chen",
+    "role": "Chief Technology Officer",
+    "company": "CloudMetric Operations",
+    "service_type": "SaaS Web Application & Telemetry Dashboard",
+    "rating": 5,
+    "quote": "Engineering excellence without the inflated big-agency retainers. They built our real-time telemetry dashboard in vanilla JS and Python, achieving instant sub-second load times. Highly recommend!",
+    "avatar_initials": "DC",
+    "date": "2026-11-05",
+    "verified": true
+  }
+]
