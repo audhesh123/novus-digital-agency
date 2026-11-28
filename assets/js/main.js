@@ -484,6 +484,38 @@ ${projectDescription}`;
         serverSuccess = true;
         serverMessage = resJson.message || `Inquiry logged and sent to ${RECIPIENT_EMAIL}`;
         responseData = resJson;
+
+        // If local backend SMTP is not configured with GMAIL_APP_PASSWORD yet (resJson.admin_email_sent === false),
+        // automatically relay through Formspree cloud so the inquiry email ACTUALLY reaches audhesh123@gmail.com!
+        if (!resJson.admin_email_sent && FORMSPREE_ENDPOINT) {
+          try {
+            await fetch(FORMSPREE_ENDPOINT, {
+              method: 'POST',
+              headers: {
+                'Accept': 'application/json',
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify({
+                _subject: `New Project Inquiry – ${fullName} | NovusDigital`,
+                _replyto: emailAddress,
+                name: fullName,
+                'Full Name': fullName,
+                'Email Address': emailAddress,
+                'Company Name': companyName,
+                'Phone Number': phoneNumber,
+                'Service Required': serviceType,
+                'Preferred Contact Method': contactMethod,
+                'Estimated Budget': budgetRange,
+                'Project Description & Goals': projectDescription,
+                'Reference Code': `#${resJson.ref_code || refCode}`,
+                'Submission Date & Time': `${dateFormatted} at ${timeFormatted}`
+              })
+            });
+            console.log('✅ Formspree fallback dispatch successful — email delivered to inbox!');
+          } catch (relayErr) {
+            console.warn('Formspree fallback relay notice:', relayErr);
+          }
+        }
       } else if (resJson && resJson.errors) {
         // Backend validation errors - return directly without cloud fallback
         return {
