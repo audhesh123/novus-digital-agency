@@ -1855,6 +1855,19 @@ body.is-admin .testimonial-delete-btn {
   background: rgba(10, 15, 29, 0.95);
 }
 
+.form-control.is-invalid {
+  border-color: #ef4444 !important;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.25) !important;
+  background: rgba(35, 14, 20, 0.95) !important;
+}
+
+.field-error-text {
+  color: #f87171;
+  font-size: 0.8rem;
+  margin-top: 0.35rem;
+  display: block;
+}
+
 .form-control::placeholder {
   color: var(--text-muted);
 }

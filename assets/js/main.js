@@ -376,64 +376,139 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   // --------------------------------------------------------------------------
-  // 6. Unified Email Dispatch Engine (POST /api/send-quote + mailto)
+  // 6. Unified Dynamic Email Dispatch Engine (POST /api/send-quote)
   // --------------------------------------------------------------------------
   function validateEmail(email) {
-    const re = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    return re.test(email);
+    const re = /^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$/;
+    return re.test(String(email || '').trim());
+  }
+
+  function setFieldError(fieldEl, errorMsg) {
+    if (!fieldEl) return;
+    fieldEl.classList.add('is-invalid');
+    const parent = fieldEl.closest('.form-group') || fieldEl.parentElement;
+    if (parent) {
+      let errText = parent.querySelector('.field-error-text');
+      if (!errText) {
+        errText = document.createElement('span');
+        errText.className = 'field-error-text';
+        parent.appendChild(errText);
+      }
+      errText.textContent = errorMsg;
+    }
+
+    const clearError = () => {
+      fieldEl.classList.remove('is-invalid');
+      const parentNow = fieldEl.closest('.form-group') || fieldEl.parentElement;
+      const err = parentNow?.querySelector('.field-error-text');
+      if (err) err.remove();
+      fieldEl.removeEventListener('input', clearError);
+      fieldEl.removeEventListener('change', clearError);
+    };
+    fieldEl.addEventListener('input', clearError);
+    fieldEl.addEventListener('change', clearError);
+  }
+
+  function clearAllFieldErrors(container) {
+    if (!container) return;
+    const invalidFields = container.querySelectorAll('.is-invalid');
+    invalidFields.forEach(el => el.classList.remove('is-invalid'));
+    const errorTexts = container.querySelectorAll('.field-error-text');
+    errorTexts.forEach(el => el.remove());
   }
 
   async function sendEmailAndQuote({
     fullName,
     emailAddress,
-    companyName = 'N/A',
-    phoneNumber = 'N/A',
+    companyName = 'Not provided',
+    phoneNumber = 'Not provided',
     serviceType = 'Website Development',
-    budgetRange = 'Flexible',
+    budgetRange = '1k-2.5k',
     timeline = 'Within 1 month',
-    contactMethod = 'Email',
-    projectDescription = ''
+    contactMethod = 'Not specified',
+    projectDescription = '',
+    websiteUrlTrap = ''
   }) {
-    // 1. Generate unique reference ID and timestamp for every submission
-    const refCode = 'NV-' + Math.floor(1000 + Math.random() * 9000);
+    // 1. Generate unique fallback reference ID and timestamp
     const now = new Date();
+    const refCode = 'NV-' + now.toISOString().slice(2, 10).replace(/-/g, '') + '-' + Math.floor(1000 + Math.random() * 9000);
     const timeFormatted = now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
     const dateFormatted = now.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-    const emailSubject = `New Project Inquiry from ${fullName} (${serviceType}) - #${refCode}`;
+    const emailSubject = `New Project Inquiry – ${fullName} | NovusDigital`;
 
     const emailBody = 
-`======================================================================
-NEW CLIENT INQUIRY: ${fullName}
-======================================================================
-Reference ID:       #${refCode}
-Submitted On:       ${dateFormatted} at ${timeFormatted}
+`Hello NovusDigital Team,
 
-CLIENT DETAILS:
-----------------------------------------------------------------------
-• Client Name:        ${fullName}
-• Email Address:      ${emailAddress}
-• Phone / WhatsApp:   ${phoneNumber}
-• Company / Brand:    ${companyName}
+You have received a new project inquiry through your website.
 
-PROJECT SPECIFICATIONS:
-----------------------------------------------------------------------
-• Service Requested:  ${serviceType}
-• Estimated Budget:   ${budgetRange}
-• Expected Timeline:  ${timeline}
-• Preferred Contact:  ${contactMethod}
+Client Information
+Full Name: ${fullName}
+Email Address: ${emailAddress}
+Company Name: ${companyName}
+Phone Number: ${phoneNumber}
+Project Information
+Service Required: ${serviceType}
+Preferred Contact Method: ${contactMethod}
+Estimated Budget: ${budgetRange}
+Project Description & Goals
+${projectDescription}`;
 
-PROJECT DESCRIPTION & GOALS:
-----------------------------------------------------------------------
-${projectDescription}
-======================================================================`;
-
-    // 2. Prepare mailto URI
     const mailtoUrl = `mailto:${RECIPIENT_EMAIL}?subject=${encodeURIComponent(emailSubject)}&body=${encodeURIComponent(emailBody)}`;
     let serverSuccess = false;
     let serverMessage = '';
+    let responseData = null;
 
-    // 3. Dispatch via Formspree Cloud Relay
-    if (FORMSPREE_ENDPOINT) {
+    // 2. PRIMARY DISPATCH: Direct Backend Python API (/api/send-quote)
+    try {
+      const localRes = await fetch('/api/send-quote', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ref_code: refCode,
+          full_name: fullName,
+          email_address: emailAddress,
+          company_name: companyName,
+          phone_number: phoneNumber,
+          service_type: serviceType,
+          budget_range: budgetRange,
+          timeline: timeline,
+          contact_method: contactMethod,
+          project_description: projectDescription,
+          website_url_trap: websiteUrlTrap
+        })
+      });
+
+      const resJson = await localRes.json().catch(() => null);
+
+      if (localRes.ok && resJson && resJson.success) {
+        serverSuccess = true;
+        serverMessage = resJson.message || `Inquiry logged and sent to ${RECIPIENT_EMAIL}`;
+        responseData = resJson;
+      } else if (resJson && resJson.errors) {
+        // Backend validation errors - return directly without cloud fallback
+        return {
+          success: false,
+          message: resJson.message || 'Please correct the highlighted errors.',
+          errors: resJson.errors,
+          refCode,
+          timeFormatted,
+          mailtoUrl
+        };
+      } else if (resJson && !resJson.success) {
+        return {
+          success: false,
+          message: resJson.message || 'Server was unable to process the proposal request.',
+          refCode,
+          timeFormatted,
+          mailtoUrl
+        };
+      }
+    } catch (apiErr) {
+      console.warn('Backend API /api/send-quote unreachable. Attempting fallback dispatch...', apiErr);
+    }
+
+    // 3. FALLBACK DISPATCH: Formspree Cloud Relay (only if backend server is unreachable)
+    if (!serverSuccess && FORMSPREE_ENDPOINT) {
       try {
         const fsRes = await fetch(FORMSPREE_ENDPOINT, {
           method: 'POST',
@@ -442,17 +517,16 @@ ${projectDescription}
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({
-            _subject: `New Inquiry from ${fullName} (${serviceType})`,
+            _subject: `New Project Inquiry – ${fullName} | NovusDigital`,
             _replyto: emailAddress,
             name: fullName,
-            'Client Full Name': fullName,
+            'Full Name': fullName,
             'Email Address': emailAddress,
-            'Phone / WhatsApp': phoneNumber,
-            'Company / Brand': companyName,
-            'Service Requested': serviceType,
-            'Estimated Budget': budgetRange,
-            'Desired Timeline': timeline,
+            'Company Name': companyName,
+            'Phone Number': phoneNumber,
+            'Service Required': serviceType,
             'Preferred Contact Method': contactMethod,
+            'Estimated Budget': budgetRange,
             'Project Description & Goals': projectDescription,
             'Reference Code': `#${refCode}`,
             'Submission Date & Time': `${dateFormatted} at ${timeFormatted}`
@@ -464,88 +538,23 @@ ${projectDescription}
           serverMessage = `Inquiry #${refCode} from ${fullName} dispatched to ${RECIPIENT_EMAIL}`;
         } else {
           const errData = await fsRes.json().catch(() => ({}));
-          console.warn('Formspree response not ok:', fsRes.status, errData);
-          serverMessage = errData.error || `Formspree responded with HTTP ${fsRes.status}`;
+          serverMessage = errData.error || `Service returned HTTP ${fsRes.status}`;
         }
-      } catch (err) {
-        console.warn('Formspree dispatch error:', err);
-        serverMessage = 'Network connection issue with cloud dispatch.';
+      } catch (fsErr) {
+        console.warn('Fallback Formspree dispatch error:', fsErr);
       }
     }
 
-    // 4. Local server / API recording
-    if (!serverSuccess) {
-      try {
-        const localRes = await fetch('/api/send-quote', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            ref_code: refCode,
-            full_name: fullName,
-            email_address: emailAddress,
-            company_name: companyName,
-            phone_number: phoneNumber,
-            service_type: serviceType,
-            budget_range: budgetRange,
-            timeline: timeline,
-            contact_method: contactMethod,
-            project_description: projectDescription
-          })
-        });
-        if (localRes.ok) {
-          const localData = await localRes.json().catch(() => ({}));
-          if (localData.success) {
-            serverSuccess = true;
-            serverMessage = localData.message || `Quote request stored and sent to ${RECIPIENT_EMAIL}`;
-          }
-        }
-      } catch (err) {
-        // Local API not reachable
-      }
-    } else {
-      // If Formspree succeeded, asynchronously log to local server as backup
-      try {
-        fetch('/api/send-quote', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            ref_code: refCode,
-            full_name: fullName,
-            email_address: emailAddress,
-            company_name: companyName,
-            phone_number: phoneNumber,
-            service_type: serviceType,
-            budget_range: budgetRange,
-            timeline: timeline,
-            contact_method: contactMethod,
-            project_description: projectDescription
-          })
-        }).catch(() => {});
-      } catch (e) {}
-    }
-
-    // Fallback: If cloud dispatch failed, trigger native mailto
-    if (!serverSuccess) {
-      try {
-        const mailtoTrigger = document.createElement('a');
-        mailtoTrigger.href = mailtoUrl;
-        mailtoTrigger.style.display = 'none';
-        document.body.appendChild(mailtoTrigger);
-        mailtoTrigger.click();
-        setTimeout(() => {
-          document.body.removeChild(mailtoTrigger);
-        }, 500);
-      } catch (e) {
-        console.warn('Could not launch mailto link automatically', e);
-      }
-    }
-
+    // 4. Return result
     return {
       success: serverSuccess,
-      refCode,
-      timeFormatted,
-      dateFormatted,
-      message: serverMessage || (serverSuccess ? `Quote request dispatched to ${RECIPIENT_EMAIL}` : 'Dispatch pending'),
+      refCode: responseData?.ref_code || refCode,
+      timeFormatted: responseData?.timestamp || `${dateFormatted} at ${timeFormatted}`,
+      message: serverMessage || (serverSuccess ? `Inquiry transmitted to ${RECIPIENT_EMAIL}` : 'Could not transmit inquiry. Please try again or email us directly.'),
+      adminEmailSent: responseData?.admin_email_sent || false,
+      customerEmailSent: responseData?.customer_email_sent || false,
+      adminNote: responseData?.admin_note || '',
+      customerNote: responseData?.customer_note || '',
       mailtoUrl,
       data: { fullName, serviceType, budgetRange, refCode }
     };
@@ -554,36 +563,59 @@ ${projectDescription}
   // --------------------------------------------------------------------------
   // 7. Modal Form Submit Handler
   // --------------------------------------------------------------------------
+  let isModalSubmitting = false;
+
   async function handleModalSubmit(e) {
     e.preventDefault();
+    if (isModalSubmitting) return;
+
     const form = e.target;
-    const feedback = modalOverlay?.querySelector('#modalFormFeedback');
     const submitBtn = form.querySelector('#modalSubmitBtn');
     const originalText = submitBtn ? submitBtn.innerHTML : 'Send Free Quote & Email';
 
-    const fullName = form.querySelector('#modalFullName')?.value.trim();
-    const emailAddress = form.querySelector('#modalEmail')?.value.trim();
-    const phoneNumber = form.querySelector('#modalPhone')?.value.trim() || 'N/A';
-    const serviceType = form.querySelector('#modalService')?.value || 'Website Development';
-    const budgetRange = form.querySelector('#modalBudget')?.value || '$1,000 – $2,500';
-    const timeline = form.querySelector('#modalTimeline')?.value || 'Within 1 month';
-    const projectDescription = form.querySelector('#modalDescription')?.value.trim();
+    const fullNameInput = form.querySelector('#modalFullName');
+    const emailInput = form.querySelector('#modalEmail');
+    const phoneInput = form.querySelector('#modalPhone');
+    const serviceSelect = form.querySelector('#modalService');
+    const budgetSelect = form.querySelector('#modalBudget');
+    const timelineSelect = form.querySelector('#modalTimeline');
+    const projectDescInput = form.querySelector('#modalDescription');
 
-    // Validation
-    if (!fullName) {
-      showModalFeedback('Please enter your full name.', 'error');
-      return;
+    clearAllFieldErrors(form);
+
+    const fullName = fullNameInput?.value.trim() || '';
+    const emailAddress = emailInput?.value.trim() || '';
+    const phoneNumber = phoneInput?.value.trim() || 'Not provided';
+    const serviceType = serviceSelect?.value || 'Website Development';
+    const budgetRange = budgetSelect?.value || '$1,000 – $2,500';
+    const timeline = timelineSelect?.value || 'Within 1 month';
+    const projectDescription = projectDescInput?.value.trim() || '';
+
+    // Field-level Validation
+    let hasError = false;
+    if (!fullName || fullName.length < 2) {
+      setFieldError(fullNameInput, 'Please enter your full name (at least 2 characters).');
+      if (!hasError) fullNameInput?.focus();
+      hasError = true;
     }
     if (!emailAddress || !validateEmail(emailAddress)) {
-      showModalFeedback('Please provide a valid work email address.', 'error');
-      return;
+      setFieldError(emailInput, 'Please enter a valid work email address.');
+      if (!hasError) emailInput?.focus();
+      hasError = true;
     }
-    if (!projectDescription) {
-      showModalFeedback('Please describe what you would like to build or achieve.', 'error');
+    if (!projectDescription || projectDescription.length < 5) {
+      setFieldError(projectDescInput, 'Please describe your project goals (at least 5 characters).');
+      if (!hasError) projectDescInput?.focus();
+      hasError = true;
+    }
+
+    if (hasError) {
+      showModalFeedback('Please correct the highlighted fields.', 'error');
       return;
     }
 
-    // Button loading
+    // Button loading state
+    isModalSubmitting = true;
     if (submitBtn) {
       submitBtn.disabled = true;
       submitBtn.innerHTML = `
@@ -599,15 +631,22 @@ ${projectDescription}
       const result = await sendEmailAndQuote({
         fullName,
         emailAddress,
+        companyName: 'Not provided',
         phoneNumber,
         serviceType,
         budgetRange,
         timeline,
+        contactMethod: 'Email',
         projectDescription
       });
 
       if (!result.success) {
-        showModalFeedback(result.message || 'Could not send request. Please email us directly at ' + RECIPIENT_EMAIL, 'error');
+        showModalFeedback(result.message || 'Could not process proposal request. Please try again.', 'error');
+        if (result.errors) {
+          if (result.errors.full_name) setFieldError(fullNameInput, result.errors.full_name);
+          if (result.errors.email_address) setFieldError(emailInput, result.errors.email_address);
+          if (result.errors.project_description) setFieldError(projectDescInput, result.errors.project_description);
+        }
         return;
       }
 
@@ -632,6 +671,7 @@ ${projectDescription}
     } catch (err) {
       showModalFeedback('Failed to process request. Please try again or email us directly at ' + RECIPIENT_EMAIL, 'error');
     } finally {
+      isModalSubmitting = false;
       if (submitBtn) {
         submitBtn.disabled = false;
         submitBtn.innerHTML = originalText;
@@ -654,55 +694,82 @@ ${projectDescription}
   const onPageFeedback = document.getElementById('formFeedback');
 
   if (onPageQuoteForm) {
+    let isOnPageSubmitting = false;
+
     onPageQuoteForm.addEventListener('submit', async (e) => {
       e.preventDefault();
+      if (isOnPageSubmitting) return;
 
       const submitBtn = onPageQuoteForm.querySelector('button[type="submit"]');
       const originalBtnText = submitBtn ? submitBtn.innerHTML : 'Request a Free Quote →';
 
-      const fullName = onPageQuoteForm.querySelector('#fullName')?.value.trim();
-      const emailAddress = onPageQuoteForm.querySelector('#emailAddress')?.value.trim();
-      const companyName = onPageQuoteForm.querySelector('#companyName')?.value.trim() || 'N/A';
-      const phoneNumber = onPageQuoteForm.querySelector('#phoneNumber')?.value.trim() || 'N/A';
-      const serviceType = onPageQuoteForm.querySelector('#serviceType')?.value || 'Website Development';
-      const contactMethod = onPageQuoteForm.querySelector('#contactMethod')?.value || 'Email';
+      // Inputs
+      const fullNameInput = onPageQuoteForm.querySelector('#fullName');
+      const emailInput = onPageQuoteForm.querySelector('#emailAddress');
+      const companyInput = onPageQuoteForm.querySelector('#companyName');
+      const phoneInput = onPageQuoteForm.querySelector('#phoneNumber');
+      const serviceSelect = onPageQuoteForm.querySelector('#serviceType');
+      const contactSelect = onPageQuoteForm.querySelector('#contactMethod');
       const budgetRadio = onPageQuoteForm.querySelector('input[name="budget_range"]:checked');
-      const budgetRange = budgetRadio ? budgetRadio.value : 'Standard ($1,000 – $2,500)';
-      const projectDescription = onPageQuoteForm.querySelector('#projectDesc')?.value.trim();
+      const projectDescInput = onPageQuoteForm.querySelector('#projectDesc');
+      const honeypotInput = onPageQuoteForm.querySelector('#honeypotWebsite');
 
-      // Clear previous feedback
+      // Clear previous field errors and feedback banner
+      clearAllFieldErrors(onPageQuoteForm);
       if (onPageFeedback) {
         onPageFeedback.style.display = 'none';
         onPageFeedback.className = 'form-feedback';
         onPageFeedback.innerHTML = '';
       }
 
-      // Validation
-      if (!fullName) {
-        showOnPageFeedback('Please enter your full name.', 'error');
-        onPageQuoteForm.querySelector('#fullName')?.focus();
-        return;
+      const fullName = fullNameInput?.value.trim() || '';
+      const emailAddress = emailInput?.value.trim() || '';
+      const companyName = companyInput?.value.trim() || 'Not provided';
+      const phoneNumber = phoneInput?.value.trim() || 'Not provided';
+      const serviceType = serviceSelect?.value || 'website-development';
+      const contactMethod = contactSelect?.value || 'email';
+      const budgetRange = budgetRadio ? budgetRadio.value : '1k-2.5k';
+      const projectDescription = projectDescInput?.value.trim() || '';
+      const websiteUrlTrap = honeypotInput ? honeypotInput.value.trim() : '';
+
+      // Field-level Validation
+      let hasError = false;
+      if (!fullName || fullName.length < 2) {
+        setFieldError(fullNameInput, 'Please enter your full name (at least 2 characters).');
+        if (!hasError) fullNameInput?.focus();
+        hasError = true;
       }
       if (!emailAddress || !validateEmail(emailAddress)) {
-        showOnPageFeedback('Please provide a valid email address so we can reply.', 'error');
-        onPageQuoteForm.querySelector('#emailAddress')?.focus();
-        return;
+        setFieldError(emailInput, 'Please enter a valid email address.');
+        if (!hasError) emailInput?.focus();
+        hasError = true;
       }
-      if (!projectDescription) {
-        showOnPageFeedback('Please provide a short description of your project or requirements.', 'error');
-        onPageQuoteForm.querySelector('#projectDesc')?.focus();
+      if (!serviceType) {
+        setFieldError(serviceSelect, 'Please select the service you require.');
+        if (!hasError) serviceSelect?.focus();
+        hasError = true;
+      }
+      if (!projectDescription || projectDescription.length < 5) {
+        setFieldError(projectDescInput, 'Please describe your project goals (at least 5 characters).');
+        if (!hasError) projectDescInput?.focus();
+        hasError = true;
+      }
+
+      if (hasError) {
+        showOnPageFeedback('Please correct the highlighted fields before submitting.', 'error');
         return;
       }
 
-      // Loading state
+      // Enter loading state & disable duplicate submission
+      isOnPageSubmitting = true;
       if (submitBtn) {
         submitBtn.disabled = true;
         submitBtn.innerHTML = `
-          <svg class="spinner" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="animation: spin 1s linear infinite; vertical-align: middle; margin-right: 6px;">
+          <svg class="spinner" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="animation: spin 1s linear infinite; vertical-align: middle; margin-right: 8px;">
             <circle cx="12" cy="12" r="10" stroke-opacity="0.25"></circle>
             <path d="M12 2a10 10 0 0 1 10 10"></path>
           </svg>
-          Sending Inquiry to ${RECIPIENT_EMAIL}...
+          Transmitting Proposal Request...
         `;
       }
 
@@ -715,37 +782,46 @@ ${projectDescription}
           serviceType,
           budgetRange,
           contactMethod,
-          projectDescription
+          projectDescription,
+          websiteUrlTrap
         });
 
+        // Never show success before successful form processing!
         if (!result.success) {
           showOnPageFeedback(
-            `Could not dispatch automatically (${result.message}). Please email us directly at ${RECIPIENT_EMAIL} or try again.`,
+            result.message || `Could not submit your proposal request. Please email us directly at ${RECIPIENT_EMAIL}.`,
             'error'
           );
+          if (result.errors) {
+            if (result.errors.full_name) setFieldError(fullNameInput, result.errors.full_name);
+            if (result.errors.email_address) setFieldError(emailInput, result.errors.email_address);
+            if (result.errors.service_type) setFieldError(serviceSelect, result.errors.service_type);
+            if (result.errors.project_description) setFieldError(projectDescInput, result.errors.project_description);
+          }
           return;
         }
 
+        // Render Professional Success State
         const successHTML = `
-          <div style="text-align: center; padding: 1.25rem 0;">
-            <div style="width: 56px; height: 56px; border-radius: 50%; background: rgba(16, 185, 129, 0.2); border: 2px solid #10b981; color: #34d399; display: flex; align-items: center; justify-content: center; margin: 0 auto 1rem auto;">
+          <div style="text-align: center; padding: 1.5rem 0.5rem;">
+            <div style="width: 56px; height: 56px; border-radius: 50%; background: rgba(16, 185, 129, 0.2); border: 2px solid #10b981; color: #34d399; display: flex; align-items: center; justify-content: center; margin: 0 auto 1.25rem auto;">
               <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"></polyline></svg>
             </div>
-            <h4 style="color: #ffffff; font-size: 1.3rem; margin-bottom: 0.4rem; font-weight: 700;">Inquiry Dispatched Successfully!</h4>
-            <p style="color: #cbd5e1; font-size: 0.95rem; margin-bottom: 0.6rem; max-width: 520px; margin-left: auto; margin-right: auto; line-height: 1.6;">
-              Thank you, <strong>${fullName}</strong>! Your quote request has been transmitted directly to <strong>${RECIPIENT_EMAIL}</strong>.
+            <h3 style="color: #ffffff; font-size: 1.35rem; margin-bottom: 0.5rem; font-weight: 800;">Proposal Request Dispatched!</h3>
+            <p style="color: #cbd5e1; font-size: 0.95rem; margin-bottom: 1rem; max-width: 540px; margin-left: auto; margin-right: auto; line-height: 1.6;">
+              Thank you, <strong>${fullName}</strong>! Your inquiry has been securely submitted to our engineering team. An automated notification has been logged for <strong>${RECIPIENT_EMAIL}</strong>.
             </p>
-            <div style="display: inline-block; background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 8px; padding: 0.5rem 1rem; margin-bottom: 1.15rem; font-size: 0.85rem; color: #94a3b8;">
-              <span style="color: #38bdf8; font-weight: 600;">Ref Code:</span> #${result.refCode} &nbsp;|&nbsp; 
-              <span style="color: #38bdf8; font-weight: 600;">Time:</span> ${result.timeFormatted} &nbsp;|&nbsp; 
-              <span style="color: #34d399; font-weight: 600;">Status:</span> Delivered
+            <div style="display: inline-block; background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 8px; padding: 0.65rem 1.25rem; margin-bottom: 1.25rem; font-size: 0.85rem; color: #94a3b8;">
+              <span style="color: #38bdf8; font-weight: 700;">Ref ID:</span> #${result.refCode} &nbsp;|&nbsp; 
+              <span style="color: #38bdf8; font-weight: 700;">Time:</span> ${result.timeFormatted} &nbsp;|&nbsp; 
+              <span style="color: #34d399; font-weight: 700;">Status:</span> Recorded
             </div>
-            <p style="color: #94a3b8; font-size: 0.825rem; margin-bottom: 1.25rem;">
-              💡 <em>Note for Gmail:</em> Every quote generates a unique reference (#${result.refCode}) and timestamp so each email appears as a separate conversation in your inbox.
+            <p style="color: #94a3b8; font-size: 0.825rem; margin-bottom: 1.25rem; max-width: 480px; margin-left: auto; margin-right: auto;">
+              ⚡ We review all incoming project proposals within <strong>24 hours</strong>. A confirmation summary was generated for your records.
             </p>
             <div style="display: flex; gap: 0.75rem; justify-content: center; flex-wrap: wrap;">
               <button type="button" class="btn btn-primary btn-sm" id="btnResetQuoteForm">
-                + Send Another Inquiry
+                + Submit Another Proposal
               </button>
               <a href="${result.mailtoUrl}" class="btn btn-secondary btn-sm" target="_blank" rel="noopener">
                 Open in Email App
@@ -764,14 +840,15 @@ ${projectDescription}
             onPageQuoteForm.reset();
             onPageFeedback.style.display = 'none';
             onPageFeedback.innerHTML = '';
-            onPageQuoteForm.querySelector('#fullName')?.focus();
+            fullNameInput?.focus();
           });
         }
 
         onPageQuoteForm.reset();
       } catch (err) {
-        showOnPageFeedback('There was an issue sending your request. Please email us directly at ' + RECIPIENT_EMAIL, 'error');
+        showOnPageFeedback('An unexpected error occurred while transmitting your request. Please email us directly at ' + RECIPIENT_EMAIL, 'error');
       } finally {
+        isOnPageSubmitting = false;
         if (submitBtn) {
           submitBtn.disabled = false;
           submitBtn.innerHTML = originalBtnText;

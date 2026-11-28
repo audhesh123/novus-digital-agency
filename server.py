@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Novus Digital - Local Server with Interactive Email & Quote API Endpoint
-Serves static website files and handles /api/send-quote submissions.
-Supports direct Gmail SMTP delivery when GMAIL_APP_PASSWORD is set in .env.
+NovusDigital - Modern Web Server with Dynamic Email Notification System
+Handles static website routing and automated email notifications for project proposals.
+Supports live SMTP (Gmail, Hostinger, custom) with HTML/plain-text templates,
+anti-injection filtering, rate limiting, and customer autoresponder confirmation.
 """
 
 import http.server
@@ -13,18 +14,55 @@ import os
 import sys
 import datetime
 import smtplib
+import re
+import html
+import time
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
+from email.utils import formatdate, make_msgid
 
-PORT = 8080
 DIRECTORY = os.path.dirname(os.path.abspath(__file__))
 LEADS_FILE = os.path.join(DIRECTORY, "leads.json")
 TESTIMONIALS_FILE = os.path.join(DIRECTORY, "testimonials.json")
 OUTBOX_LOG = os.path.join(DIRECTORY, "leads_outbox.log")
 ENV_FILE = os.path.join(DIRECTORY, ".env")
 
-# Helper to load .env without external dependencies
+# In-memory rate limiting tracker: { ip: [timestamp1, timestamp2, ...] }
+RATE_LIMIT_STORE = {}
+RATE_LIMIT_WINDOW = 600  # 10 minutes
+RATE_LIMIT_MAX_REQUESTS = 10  # Maximum submissions per IP per 10 minutes
+
+# Friendly mappings for service selection
+SERVICE_MAPPING = {
+    "website-development": "Website Development",
+    "wordpress-development": "WordPress Development",
+    "ecommerce-development": "E-commerce Website",
+    "web-app-development": "Web Application Development",
+    "mobile-app-development": "Mobile Application Development",
+    "ui-ux-design": "UI/UX Interface Design",
+    "website-redesign": "Website Redesign",
+    "maintenance-support": "Maintenance & Support",
+    "product-inquiry": "Digital Product Inquiry / Licensing",
+    "other-consultation": "Other / General Consultation"
+}
+
+# Friendly mappings for budget selection
+BUDGET_MAPPING = {
+    "under-1k": "< $1,000",
+    "1k-2.5k": "$1,000 – $2,500",
+    "2.5k-5k": "$2,500 – $5,000",
+    "5k-plus": "$5,000+"
+}
+
+# Friendly mappings for contact methods
+CONTACT_METHOD_MAPPING = {
+    "email": "Email",
+    "phone": "Phone Call",
+    "whatsapp": "WhatsApp"
+}
+
 def load_env():
+    """Reads .env key-value pairs without requiring third-party libraries."""
     env = {}
     if os.path.exists(ENV_FILE):
         try:
@@ -40,11 +78,87 @@ def load_env():
 
 env_config = load_env()
 PORT = int(os.environ.get("PORT") or env_config.get("PORT") or 8080)
-RECIPIENT_EMAIL = env_config.get("RECIPIENT_EMAIL") or os.environ.get("RECIPIENT_EMAIL", "audhesh123@gmail.com")
-SMTP_HOST = env_config.get("SMTP_HOST") or os.environ.get("SMTP_HOST", "smtp.gmail.com")
-SMTP_PORT = int(env_config.get("SMTP_PORT") or os.environ.get("SMTP_PORT", 587))
-GMAIL_USER = env_config.get("GMAIL_USER") or env_config.get("SMTP_USER") or os.environ.get("GMAIL_USER", "")
-GMAIL_APP_PASSWORD = env_config.get("GMAIL_APP_PASSWORD") or env_config.get("SMTP_PASS") or os.environ.get("GMAIL_APP_PASSWORD", "")
+DEFAULT_ADMIN_EMAIL = "audhesh123@gmail.com"
+
+def get_config():
+    """Retrieves up-to-date configuration values on demand."""
+    current = load_env()
+    return {
+        "admin_email": current.get("RECIPIENT_EMAIL") or os.environ.get("RECIPIENT_EMAIL") or DEFAULT_ADMIN_EMAIL,
+        "smtp_host": current.get("SMTP_HOST") or os.environ.get("SMTP_HOST") or "smtp.gmail.com",
+        "smtp_port": int(current.get("SMTP_PORT") or os.environ.get("SMTP_PORT") or 587),
+        "smtp_user": current.get("GMAIL_USER") or current.get("SMTP_USER") or os.environ.get("GMAIL_USER") or "",
+        "smtp_pass": current.get("GMAIL_APP_PASSWORD") or current.get("SMTP_PASS") or os.environ.get("GMAIL_APP_PASSWORD") or ""
+    }
+
+def sanitize_header_value(value: str) -> str:
+    """Strips CRLF to strictly prevent email header injection attacks."""
+    if not value:
+        return ""
+    # Remove carriage returns and newlines, collapse consecutive whitespace
+    cleaned = re.sub(r"[\r\n\t]+", " ", str(value)).strip()
+    return cleaned
+
+EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
+
+def is_valid_email(email_str: str) -> bool:
+    """Validates an email address against format and length restrictions."""
+    if not email_str or len(email_str) > 254:
+        return False
+    return bool(EMAIL_REGEX.match(email_str.strip()))
+
+def is_rate_limited(client_ip: str) -> bool:
+    """Checks whether the client IP has exceeded the submission rate limit."""
+    now = time.time()
+    history = RATE_LIMIT_STORE.get(client_ip, [])
+    # Filter timestamps older than the window
+    history = [t for t in history if now - t < RATE_LIMIT_WINDOW]
+    max_allowed = 100 if client_ip in ["127.0.0.1", "::1", "localhost"] else RATE_LIMIT_MAX_REQUESTS
+    if len(history) >= max_allowed:
+        RATE_LIMIT_STORE[client_ip] = history
+        return True
+    history.append(now)
+    RATE_LIMIT_STORE[client_ip] = history
+    return False
+
+def send_smtp_email(smtp_host, smtp_port, smtp_user, smtp_pass, from_addr, to_addr, reply_to, subject, text_body, html_body):
+    """
+    Sends a dual-part MIME email (text fallback + rich responsive HTML).
+    Returns (success: bool, detail_message: str).
+    """
+    if not smtp_user or not smtp_pass:
+        return False, "SMTP credentials (GMAIL_USER / GMAIL_APP_PASSWORD) not configured"
+
+    try:
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = subject
+        msg["From"] = from_addr
+        msg["To"] = to_addr
+        if reply_to:
+            msg["Reply-To"] = reply_to
+        msg["Date"] = formatdate(localtime=True)
+        msg["Message-ID"] = make_msgid(domain="novusdigital.com")
+
+        # Plain text fallback
+        text_part = MIMEText(text_body, "plain", "utf-8")
+        msg.attach(text_part)
+
+        # Rich HTML body
+        html_part = MIMEText(html_body, "html", "utf-8")
+        msg.attach(html_part)
+
+        # Dispatch via SMTP with STARTTLS
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+            server.ehlo()
+            if server.has_extn("STARTTLS"):
+                server.starttls()
+                server.ehlo()
+            server.login(smtp_user, smtp_pass)
+            server.send_message(msg)
+
+        return True, f"Successfully delivered to {to_addr} via {smtp_host}"
+    except Exception as e:
+        return False, f"SMTP error: {str(e)}"
 
 class NovusRequestHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
@@ -59,7 +173,7 @@ class NovusRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.handle_get_leads()
             return
 
-        # Support clean extension-less URLs (e.g. /services -> /services.html)
+        # Clean URL rewrite (e.g. /contact -> /contact.html, /services -> /services.html)
         clean_path = parsed_url.path.strip("/")
         if clean_path:
             target_html = os.path.join(DIRECTORY, f"{clean_path}.html")
@@ -76,7 +190,7 @@ class NovusRequestHandler(http.server.SimpleHTTPRequestHandler):
         super().end_headers()
 
     def do_OPTIONS(self):
-        # Enable CORS for local testing
+        # Enable CORS for local and staging access
         self.send_response(200)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
@@ -102,67 +216,433 @@ class NovusRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.send_error(404, "Endpoint Not Found")
 
     def handle_quote_submission(self):
-        # Refresh env in case .env was added/updated while running
-        current_env = load_env()
-        recipient = current_env.get("RECIPIENT_EMAIL", RECIPIENT_EMAIL)
-        smtp_user = current_env.get("GMAIL_USER") or current_env.get("SMTP_USER", GMAIL_USER)
-        smtp_pass = current_env.get("GMAIL_APP_PASSWORD") or current_env.get("SMTP_PASS", GMAIL_APP_PASSWORD)
-        smtp_host = current_env.get("SMTP_HOST", SMTP_HOST)
-        smtp_port = int(current_env.get("SMTP_PORT", SMTP_PORT))
+        """Processes contact form submissions with validation, templating, and dispatch."""
+        client_ip = self.client_address[0] if self.client_address else "127.0.0.1"
 
+        # 1. Rate limiting check
+        if is_rate_limited(client_ip):
+            self.send_json_response(
+                False,
+                "Too many inquiries received from your connection. Please wait a few minutes before submitting again.",
+                429
+            )
+            return
+
+        # 2. Parse request payload
         content_length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(content_length)
+        if content_length > 100000:  # 100 KB payload limit
+            self.send_json_response(False, "Payload size exceeds maximum allowed limit.", 413)
+            return
 
-        # Parse data (JSON or Form URL-encoded)
+        body = self.rfile.read(content_length)
         data = {}
         content_type = self.headers.get("Content-Type", "")
+
         if "application/json" in content_type:
             try:
                 data = json.loads(body.decode("utf-8"))
             except Exception:
-                self.send_json_response(False, "Invalid JSON data received", 400)
+                self.send_json_response(False, "Invalid JSON data received.", 400)
                 return
         else:
             parsed = urllib.parse.parse_qs(body.decode("utf-8", errors="replace"))
             for key, val in parsed.items():
                 data[key] = val[0] if len(val) == 1 else val
 
-        # Extract Fields
-        full_name = data.get("full_name") or data.get("fullName") or "Anonymous"
-        email_address = data.get("email_address") or data.get("emailAddress") or data.get("email") or ""
-        company = data.get("company_name") or data.get("companyName") or "N/A"
-        phone = data.get("phone_number") or data.get("phoneNumber") or "N/A"
-        service = data.get("service_type") or data.get("serviceType") or "General Inquiry"
-        budget = data.get("budget_range") or data.get("budgetRange") or "Flexible"
-        timeline = data.get("timeline") or "Within 1 month"
-        contact_method = data.get("contact_method") or data.get("contactMethod") or "Email"
-        project_desc = data.get("project_description") or data.get("projectDesc") or data.get("message") or ""
-        ref_code = data.get("ref_code") or f"NV-{datetime.datetime.now().strftime('%H%M%S')}"
-
-        # Validation
-        if not full_name or not email_address or "@" not in email_address:
-            self.send_json_response(False, "Please provide a valid name and email address.", 400)
+        # 3. Spam Honeypot Check
+        honeypot_value = data.get("website_url_trap") or data.get("honeypot") or ""
+        if honeypot_value:
+            # Bot trap triggered: silently succeed without sending emails or cluttering logs
+            print(f"[SPAM DETECTED] Bot trap triggered from {client_ip}. Silently discarded.")
+            self.send_json_response(True, "Thank you! Your inquiry has been received.", 200)
             return
 
+        # 4. Extract and sanitize raw input fields
+        raw_full_name = data.get("full_name") or data.get("fullName") or data.get("name") or ""
+        raw_email = data.get("email_address") or data.get("emailAddress") or data.get("email") or ""
+        raw_company = data.get("company_name") or data.get("companyName") or data.get("company") or ""
+        raw_phone = data.get("phone_number") or data.get("phoneNumber") or data.get("phone") or ""
+        raw_service = data.get("service_type") or data.get("serviceType") or data.get("service") or ""
+        raw_contact_method = data.get("contact_method") or data.get("contactMethod") or ""
+        raw_budget = data.get("budget_range") or data.get("budgetRange") or data.get("budget") or ""
+        raw_description = data.get("project_description") or data.get("projectDesc") or data.get("message") or ""
+
+        # Header injection sanitization
+        clean_full_name = sanitize_header_value(raw_full_name)
+        clean_email = sanitize_header_value(raw_email).lower()
+        clean_company = sanitize_header_value(raw_company)
+        clean_phone = sanitize_header_value(raw_phone)
+        clean_service = sanitize_header_value(raw_service)
+        clean_contact_method = sanitize_header_value(raw_contact_method)
+        clean_budget = sanitize_header_value(raw_budget)
+        clean_description = str(raw_description).strip()
+
+        # 5. Field Validations
+        errors = {}
+        if not clean_full_name or len(clean_full_name) < 2:
+            errors["full_name"] = "Full Name is required and must be at least 2 characters."
+        if not clean_email or not is_valid_email(clean_email):
+            errors["email_address"] = "A valid Email Address is required."
+        if not clean_service:
+            errors["service_type"] = "Service Required must be selected."
+        if not clean_description or len(clean_description) < 5:
+            errors["project_description"] = "Project Description & Goals is required (min 5 characters)."
+
+        if errors:
+            self.send_json_response(
+                False,
+                "Please correct the errors in the form.",
+                400,
+                extra={"errors": errors}
+            )
+            return
+
+        # 6. Apply Dynamic Placeholder Mappings & Optional Field Fallbacks
+        # {{full_name}} -> clean_full_name
+        # {{email}} -> clean_email
+        # {{company_name}} -> Display "Not provided" if empty
+        company_display = clean_company if (clean_company and clean_company.upper() != "N/A") else "Not provided"
+
+        # {{phone_number}} -> Display "Not provided" if empty
+        phone_display = clean_phone if (clean_phone and clean_phone.upper() != "N/A") else "Not provided"
+
+        # {{service_required}} -> Map friendly label or use sanitized value
+        service_display = SERVICE_MAPPING.get(clean_service.lower(), clean_service or "Website Development")
+
+        # {{preferred_contact_method}} -> Display "Not specified" if empty
+        method_mapped = CONTACT_METHOD_MAPPING.get(clean_contact_method.lower(), clean_contact_method)
+        contact_method_display = method_mapped if (method_mapped and method_mapped.lower() not in ["", "not specified", "n/a"]) else "Not specified"
+
+        # {{budget_range}} -> Map friendly label or use sanitized value
+        budget_display = BUDGET_MAPPING.get(clean_budget.lower(), clean_budget if clean_budget else "Not specified")
+
+        # {{project_description}} -> clean_description
+        project_description_display = clean_description
+
+        # Generate unique reference code and timestamp
+        ref_code = f"NV-{datetime.datetime.now().strftime('%y%m%d')}-{int(time.time()) % 10000:04d}"
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+        cfg = get_config()
+        admin_recipient = cfg["admin_email"]
+
+        # 7. Construct Plain-Text Admin Email Body (EXACT format requested)
+        admin_text_body = f"""Hello NovusDigital Team,
+
+You have received a new project inquiry through your website.
+
+Client Information
+Full Name: {clean_full_name}
+Email Address: {clean_email}
+Company Name: {company_display}
+Phone Number: {phone_display}
+Project Information
+Service Required: {service_display}
+Preferred Contact Method: {contact_method_display}
+Estimated Budget: {budget_display}
+Project Description & Goals
+{project_description_display}"""
+
+        admin_subject = f"New Project Inquiry – {clean_full_name} | NovusDigital"
+
+        # 8. Construct Modern Responsive HTML Admin Email Template
+        # Dark navy background with blue accents matching NovusDigital branding
+        # Safe HTML escaping for dynamic user inputs
+        safe_full_name = html.escape(clean_full_name)
+        safe_email = html.escape(clean_email)
+        safe_company = html.escape(company_display)
+        safe_phone = html.escape(phone_display)
+        safe_service = html.escape(service_display)
+        safe_contact_method = html.escape(contact_method_display)
+        safe_budget = html.escape(budget_display)
+        safe_description_html = html.escape(project_description_display).replace("\n", "<br>")
+        safe_ref_code = html.escape(ref_code)
+
+        phone_link_html = f'<a href="tel:{safe_phone}" style="color: #38bdf8; text-decoration: none;">{safe_phone}</a>' if phone_display != "Not provided" else f'<span style="color: #94a3b8;">{safe_phone}</span>'
+        reply_mailto_url = f"mailto:{safe_email}?subject={urllib.parse.quote('Re: New Project Inquiry | NovusDigital')}&body={urllib.parse.quote(f'Hi {clean_full_name},\n\nThank you for reaching out to NovusDigital regarding your inquiry for {service_display}.\n\n')}"
+
+        admin_html_body = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>New Project Inquiry &ndash; {safe_full_name}</title>
+</head>
+<body style="margin: 0; padding: 24px 12px; background-color: #0b1120; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; line-height: 1.6;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width: 640px; margin: 0 auto; background: #131d33; border: 1px solid #1e293b; border-radius: 14px; overflow: hidden; box-shadow: 0 15px 35px rgba(0, 0, 0, 0.55);">
+    <!-- Top Header Banner -->
+    <tr>
+      <td style="background: linear-gradient(135deg, #1e3a8a 0%, #2563eb 50%, #38bdf8 100%); padding: 28px 32px;">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+          <tr>
+            <td>
+              <div style="font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.12em; color: #e0f2fe; margin-bottom: 6px;">
+                ⚡ NovusDigital &bull; New Project Inquiry
+              </div>
+              <h1 style="margin: 0; color: #ffffff; font-size: 24px; font-weight: 800; line-height: 1.25; letter-spacing: -0.01em;">
+                {safe_full_name}
+              </h1>
+              <div style="margin-top: 6px; font-size: 13px; color: #bae6fd; font-weight: 500;">
+                Ref ID: <span style="font-family: monospace; font-weight: 700; color: #ffffff;">#{safe_ref_code}</span> &bull; {timestamp}
+              </div>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+
+    <!-- Body Content Area -->
+    <tr>
+      <td style="padding: 32px 30px;">
+        <p style="margin: 0 0 24px 0; font-size: 15px; color: #cbd5e1; line-height: 1.6;">
+          Hello <strong>NovusDigital Team</strong>,<br>
+          You have received a new project inquiry through your website. Details are provided below:
+        </p>
+
+        <!-- Section 1: Client Information -->
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background: #0d1629; border: 1px solid #1e293b; border-radius: 10px; margin-bottom: 22px; overflow: hidden;">
+          <tr>
+            <td style="padding: 14px 20px; background: rgba(37, 99, 235, 0.12); border-bottom: 1px solid #1e293b;">
+              <h2 style="margin: 0; font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.08em; color: #38bdf8;">
+                👤 Client Information
+              </h2>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding: 18px 20px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="font-size: 14px;">
+                <tr>
+                  <td style="padding: 6px 0; width: 140px; color: #94a3b8; font-weight: 500;">Full Name:</td>
+                  <td style="padding: 6px 0; color: #ffffff; font-weight: 700;">{safe_full_name}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 6px 0; color: #94a3b8; font-weight: 500;">Email Address:</td>
+                  <td style="padding: 6px 0;">
+                    <a href="mailto:{safe_email}" style="color: #38bdf8; text-decoration: none; font-weight: 600;">{safe_email}</a>
+                  </td>
+                </tr>
+                <tr>
+                  <td style="padding: 6px 0; color: #94a3b8; font-weight: 500;">Company Name:</td>
+                  <td style="padding: 6px 0; color: #f1f5f9;">{safe_company}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 6px 0; color: #94a3b8; font-weight: 500;">Phone Number:</td>
+                  <td style="padding: 6px 0;">{phone_link_html}</td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+
+        <!-- Section 2: Project Information -->
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background: #0d1629; border: 1px solid #1e293b; border-radius: 10px; margin-bottom: 22px; overflow: hidden;">
+          <tr>
+            <td style="padding: 14px 20px; background: rgba(37, 99, 235, 0.12); border-bottom: 1px solid #1e293b;">
+              <h2 style="margin: 0; font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.08em; color: #38bdf8;">
+                📋 Project Information
+              </h2>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding: 18px 20px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="font-size: 14px;">
+                <tr>
+                  <td style="padding: 6px 0; width: 140px; color: #94a3b8; font-weight: 500;">Service Required:</td>
+                  <td style="padding: 6px 0;">
+                    <span style="background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.3); padding: 4px 10px; border-radius: 6px; font-weight: 700; font-size: 13px;">
+                      {safe_service}
+                    </span>
+                  </td>
+                </tr>
+                <tr>
+                  <td style="padding: 6px 0; color: #94a3b8; font-weight: 500;">Preferred Contact:</td>
+                  <td style="padding: 6px 0; color: #f1f5f9; font-weight: 600;">{safe_contact_method}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 6px 0; color: #94a3b8; font-weight: 500;">Estimated Budget:</td>
+                  <td style="padding: 6px 0; color: #34d399; font-weight: 700; font-size: 15px;">{safe_budget}</td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+
+        <!-- Section 3: Project Description & Goals -->
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background: #090e1a; border: 1px solid #1e293b; border-left: 4px solid #2563eb; border-radius: 10px; margin-bottom: 28px;">
+          <tr>
+            <td style="padding: 20px;">
+              <h2 style="margin: 0 0 10px 0; font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.08em; color: #94a3b8;">
+                🎯 Project Description &amp; Goals
+              </h2>
+              <div style="color: #f8fafc; font-size: 14.5px; line-height: 1.7; font-family: inherit;">
+                {safe_description_html}
+              </div>
+            </td>
+          </tr>
+        </table>
+
+        <!-- Action Call to Action Button -->
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top: 10px;">
+          <tr>
+            <td align="center">
+              <a href="{reply_mailto_url}" style="display: inline-block; padding: 14px 28px; background: linear-gradient(135deg, #2563eb 0%, #38bdf8 100%); color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 700; font-size: 14px; box-shadow: 0 4px 15px rgba(37, 99, 235, 0.4);">
+                ✉️ Click to Reply to {safe_full_name}
+              </a>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+
+    <!-- Footer -->
+    <tr>
+      <td style="background: #0a0f1d; border-top: 1px solid #1e293b; padding: 18px 30px; text-align: center; font-size: 12px; color: #64748b;">
+        Delivered automatically to <strong>{html.escape(admin_recipient)}</strong> &bull; NovusDigital Web Application &bull; {timestamp}
+      </td>
+    </tr>
+  </table>
+</body>
+</html>"""
+
+        # 9. Construct Customer Confirmation Autoresponder Email
+        customer_subject = f"We Received Your Project Inquiry | NovusDigital"
+        customer_text_body = f"""Hello {clean_full_name},
+
+Thank you for reaching out to NovusDigital!
+
+We have successfully received your project inquiry. Our engineering and design team is reviewing your requirements and will get back to you within 24 hours.
+
+Summary of Your Submission:
+• Reference ID: #{ref_code}
+• Service Required: {service_display}
+• Estimated Budget: {budget_display}
+• Preferred Contact Method: {contact_method_display}
+• Company: {company_display}
+• Phone: {phone_display}
+
+Project Description & Goals:
+{project_description_display}
+
+What Happens Next?
+1. Our technical leads review your requirements and scope.
+2. We reach out via your preferred contact method ({contact_method_display}) to schedule a consultation or share an initial proposal.
+
+If you have additional assets or urgent questions, you can reply directly to this email or contact us at {admin_recipient}.
+
+Best regards,
+The NovusDigital Team
+https://novusdigital.com"""
+
+        customer_html_body = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>We Received Your Project Inquiry &ndash; NovusDigital</title>
+</head>
+<body style="margin: 0; padding: 24px 12px; background-color: #0b1120; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; line-height: 1.6;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width: 620px; margin: 0 auto; background: #131d33; border: 1px solid #1e293b; border-radius: 14px; overflow: hidden; box-shadow: 0 15px 35px rgba(0, 0, 0, 0.55);">
+    <!-- Top Header -->
+    <tr>
+      <td style="background: linear-gradient(135deg, #1e3a8a 0%, #2563eb 50%, #38bdf8 100%); padding: 28px 32px;">
+        <div style="font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.12em; color: #e0f2fe; margin-bottom: 6px;">
+          NovusDigital &bull; Web &amp; Digital Engineering
+        </div>
+        <h1 style="margin: 0; color: #ffffff; font-size: 22px; font-weight: 800;">
+          Thank You, {safe_full_name}!
+        </h1>
+        <div style="margin-top: 6px; font-size: 13px; color: #bae6fd;">
+          We have received your project inquiry &bull; Ref <span style="font-family: monospace; font-weight: 700; color: #ffffff;">#{safe_ref_code}</span>
+        </div>
+      </td>
+    </tr>
+
+    <!-- Body -->
+    <tr>
+      <td style="padding: 30px;">
+        <p style="margin: 0 0 20px 0; font-size: 15px; color: #cbd5e1; line-height: 1.6;">
+          Hello {safe_full_name},<br><br>
+          Thank you for reaching out to <strong>NovusDigital</strong>. We have received your project details and our engineering and design team is already reviewing them.
+        </p>
+
+        <!-- Summary Box -->
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background: #0d1629; border: 1px solid #1e293b; border-radius: 10px; margin-bottom: 22px;">
+          <tr>
+            <td style="padding: 14px 20px; background: rgba(37, 99, 235, 0.12); border-bottom: 1px solid #1e293b;">
+              <h2 style="margin: 0; font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.08em; color: #38bdf8;">
+                📋 Summary of Your Submission
+              </h2>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding: 16px 20px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="font-size: 14px;">
+                <tr>
+                  <td style="padding: 6px 0; width: 140px; color: #94a3b8;">Service Required:</td>
+                  <td style="padding: 6px 0; color: #ffffff; font-weight: 700;">{safe_service}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 6px 0; color: #94a3b8;">Estimated Budget:</td>
+                  <td style="padding: 6px 0; color: #34d399; font-weight: 700;">{safe_budget}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 6px 0; color: #94a3b8;">Preferred Contact:</td>
+                  <td style="padding: 6px 0; color: #f1f5f9;">{safe_contact_method}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 6px 0; color: #94a3b8;">Your Email:</td>
+                  <td style="padding: 6px 0; color: #38bdf8;">{safe_email}</td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+
+        <!-- Next Steps Box -->
+        <div style="background: rgba(37, 99, 235, 0.08); border-left: 3px solid #38bdf8; border-radius: 8px; padding: 16px 20px; margin-bottom: 24px;">
+          <h3 style="margin: 0 0 8px 0; font-size: 13px; font-weight: 700; color: #38bdf8;">
+            ⏱️ What Happens Next?
+          </h3>
+          <p style="margin: 0; font-size: 13.5px; color: #94a3b8; line-height: 1.6;">
+            Our team will review your project scope and contact you via <strong>{safe_contact_method}</strong> within <strong>24 hours</strong> with tailored recommendations and proposal options.
+          </p>
+        </div>
+
+        <p style="margin: 0; font-size: 14px; color: #94a3b8; line-height: 1.6;">
+          Have questions or need to send documents? Simply reply directly to this email or reach us at <a href="mailto:{html.escape(admin_recipient)}" style="color: #38bdf8; text-decoration: none;">{html.escape(admin_recipient)}</a>.
+        </p>
+      </td>
+    </tr>
+
+    <!-- Footer -->
+    <tr>
+      <td style="background: #0a0f1d; border-top: 1px solid #1e293b; padding: 18px 30px; text-align: center; font-size: 12px; color: #64748b;">
+        NovusDigital &bull; Modern Web &amp; Application Development &bull; <a href="mailto:{html.escape(admin_recipient)}" style="color: #64748b; text-decoration: none;">{html.escape(admin_recipient)}</a>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>"""
+
+        # 10. Persist Lead to leads.json
         lead_record = {
-            "timestamp": timestamp,
             "ref_code": ref_code,
-            "full_name": full_name,
-            "email_address": email_address,
-            "company_name": company,
-            "phone_number": phone,
-            "service_type": service,
-            "budget_range": budget,
-            "timeline": timeline,
-            "contact_method": contact_method,
-            "project_description": project_desc,
-            "recipient": recipient,
-            "status": "SENT"
+            "timestamp": timestamp,
+            "full_name": clean_full_name,
+            "email_address": clean_email,
+            "company_name": company_display,
+            "phone_number": phone_display,
+            "service_required": service_display,
+            "preferred_contact_method": contact_method_display,
+            "budget_range": budget_display,
+            "project_description": project_description_display,
+            "admin_recipient": admin_recipient,
+            "ip_address": client_ip,
+            "admin_email_sent": False,
+            "customer_email_sent": False,
+            "status": "RECEIVED"
         }
 
-        # 1. Save to leads.json
         leads_list = []
         if os.path.exists(LEADS_FILE):
             try:
@@ -174,203 +654,110 @@ class NovusRequestHandler(http.server.SimpleHTTPRequestHandler):
         with open(LEADS_FILE, "w", encoding="utf-8") as f:
             json.dump(leads_list, f, indent=2)
 
-        # 2. Append formatted email to outbox log
-        email_log_entry = f"""
+        # 11. Write exact Plain-Text Admin and Customer notification to leads_outbox.log
+        outbox_entry = f"""
 ================================================================================
-NEW CLIENT INQUIRY: {full_name}
+NEW CLIENT INQUIRY: {clean_full_name} [Ref: #{ref_code}]
 ================================================================================
-DATE & TIME:        {timestamp}
-REFERENCE CODE:     #{ref_code}
+Timestamp: {timestamp}
+IP Address: {client_ip}
 
-CLIENT CONTACT DETAILS:
---------------------------------------------------------------------------------
-• Full Name:        {full_name}
-• Email Address:    {email_address}
-• Phone / WhatsApp: {phone}
-• Company / Brand:  {company}
+--- ADMIN NOTIFICATION BODY (audhesh123@gmail.com) ---
+Subject: {admin_subject}
 
-PROJECT SPECIFICATIONS:
---------------------------------------------------------------------------------
-• Service Needed:   {service}
-• Estimated Budget: {budget}
-• Target Timeline:  {timeline}
-• Preferred Contact:{contact_method}
+{admin_text_body}
 
-PROJECT DESCRIPTION & REQUIREMENTS:
---------------------------------------------------------------------------------
-{project_desc}
+--- CUSTOMER CONFIRMATION AUTO-RESPONDER ({clean_email}) ---
+Subject: {customer_subject}
+
+{customer_text_body}
 ================================================================================
 """
         with open(OUTBOX_LOG, "a", encoding="utf-8") as f:
-            f.write(email_log_entry)
+            f.write(outbox_entry)
 
-        print(f"\n[NEW QUOTE SUBMISSION] From: {full_name} <{email_address}> | Service: '{service}'")
-        print(f"[STORED LOCALLY] Saved to {LEADS_FILE} and {OUTBOX_LOG}")
+        print(f"\n[NEW QUOTE SUBMISSION] From: {clean_full_name} <{clean_email}> | Service: {service_display}")
+        print(f"[LOCAL ARCHIVE] Recorded in {LEADS_FILE} and {OUTBOX_LOG}")
 
-        # 3. Real Internet SMTP Email Delivery (Gmail / Custom SMTP)
-        smtp_sent = False
-        smtp_message = ""
-        if smtp_user and smtp_pass:
-            try:
-                print(f"[SMTP DISPATCH] Connecting to {smtp_host}:{smtp_port} as {smtp_user}...")
-                company_label = f" ({company})" if company and company != "N/A" else ""
-                
-                msg = MIMEMultipart("alternative")
-                msg["Subject"] = f"New Project Inquiry: {full_name}{company_label} — {service} [#{ref_code}]"
-                msg["From"] = f"Novus Digital <{smtp_user}>"
-                msg["To"] = recipient
-                msg["Reply-To"] = f"{full_name} <{email_address}>"
+        # 12. Real SMTP Dispatch (Admin Notification & Customer Confirmation)
+        admin_sent = False
+        admin_error = ""
+        customer_sent = False
+        customer_error = ""
 
-                # Text fallback
-                text_part = MIMEText(email_log_entry, "plain", "utf-8")
-                msg.attach(text_part)
+        from_sender = f"NovusDigital <{cfg['smtp_user']}>" if cfg["smtp_user"] else f"NovusDigital <{admin_recipient}>"
+        reply_to_sender = f"{clean_full_name} <{clean_email}>"
 
-                # Modern Executive HTML Email
-                html_body = f"""
-                <!DOCTYPE html>
-                <html>
-                <head>
-                  <meta charset="utf-8">
-                  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-                  <title>New Project Inquiry from {full_name}</title>
-                </head>
-                <body style="margin: 0; padding: 24px; background-color: #0b1120; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; line-height: 1.6;">
-                  <div style="max-width: 620px; margin: 0 auto; background: #131d33; border: 1px solid #1e293b; border-radius: 14px; overflow: hidden; box-shadow: 0 15px 35px rgba(0,0,0,0.6);">
-                    
-                    <!-- Top Header Banner -->
-                    <div style="background: linear-gradient(135deg, #2563eb 0%, #38bdf8 100%); padding: 24px 28px; text-align: left;">
-                      <div style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; color: rgba(255, 255, 255, 0.85); margin-bottom: 6px;">
-                        ⚡ NEW CLIENT INQUIRY &bull; #{ref_code}
-                      </div>
-                      <h1 style="margin: 0; color: #ffffff; font-size: 24px; font-weight: 800; line-height: 1.2;">
-                        {full_name}
-                      </h1>
-                      <p style="margin: 6px 0 0 0; color: #e0f2fe; font-size: 14px; font-weight: 500;">
-                        {company if company != 'N/A' else 'Prospective Client'} &bull; {service}
-                      </p>
-                    </div>
+        if cfg["smtp_user"] and cfg["smtp_pass"]:
+            # Dispatch Admin Email
+            print(f"[SMTP DISPATCH] Sending Admin Notification to {admin_recipient}...")
+            admin_sent, admin_error = send_smtp_email(
+                smtp_host=cfg["smtp_host"],
+                smtp_port=cfg["smtp_port"],
+                smtp_user=cfg["smtp_user"],
+                smtp_pass=cfg["smtp_pass"],
+                from_addr=from_sender,
+                to_addr=admin_recipient,
+                reply_to=reply_to_sender,
+                subject=admin_subject,
+                text_body=admin_text_body,
+                html_body=admin_html_body
+            )
+            if admin_sent:
+                print(f"✅ [ADMIN EMAIL DELIVERED] Successfully delivered to {admin_recipient}")
+            else:
+                print(f"❌ [ADMIN EMAIL FAILED] {admin_error}")
 
-                    <!-- Body Container -->
-                    <div style="padding: 28px;">
+            # Dispatch Customer Confirmation Email (handled independently)
+            print(f"[SMTP DISPATCH] Sending Customer Confirmation to {clean_email}...")
+            customer_sent, customer_error = send_smtp_email(
+                smtp_host=cfg["smtp_host"],
+                smtp_port=cfg["smtp_port"],
+                smtp_user=cfg["smtp_user"],
+                smtp_pass=cfg["smtp_pass"],
+                from_addr=from_sender,
+                to_addr=clean_email,
+                reply_to=f"NovusDigital <{admin_recipient}>",
+                subject=customer_subject,
+                text_body=customer_text_body,
+                html_body=customer_html_body
+            )
+            if customer_sent:
+                print(f"✅ [CUSTOMER EMAIL DELIVERED] Successfully delivered to {clean_email}")
+            else:
+                print(f"❌ [CUSTOMER EMAIL FAILED] {customer_error}")
 
-                      <!-- Client Details Box -->
-                      <div style="background: rgba(15, 23, 42, 0.6); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; padding: 18px 20px; margin-bottom: 24px;">
-                        <h3 style="margin: 0 0 14px 0; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #38bdf8;">
-                          👤 Client Contact Information
-                        </h3>
-                        <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
-                          <tr>
-                            <td style="padding: 6px 0; color: #94a3b8; width: 140px; font-weight: 500;">Client Name:</td>
-                            <td style="padding: 6px 0; color: #ffffff; font-weight: 700; font-size: 15px;">{full_name}</td>
-                          </tr>
-                          <tr>
-                            <td style="padding: 6px 0; color: #94a3b8; font-weight: 500;">Email Address:</td>
-                            <td style="padding: 6px 0;">
-                              <a href="mailto:{email_address}" style="color: #38bdf8; text-decoration: none; font-weight: 600;">{email_address}</a>
-                            </td>
-                          </tr>
-                          <tr>
-                            <td style="padding: 6px 0; color: #94a3b8; font-weight: 500;">Phone / WhatsApp:</td>
-                            <td style="padding: 6px 0; color: #ffffff;">{phone}</td>
-                          </tr>
-                          <tr>
-                            <td style="padding: 6px 0; color: #94a3b8; font-weight: 500;">Company / Brand:</td>
-                            <td style="padding: 6px 0; color: #ffffff;">{company}</td>
-                          </tr>
-                        </table>
-                      </div>
-
-                      <!-- Project Specifications Box -->
-                      <div style="background: rgba(15, 23, 42, 0.6); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; padding: 18px 20px; margin-bottom: 24px;">
-                        <h3 style="margin: 0 0 14px 0; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #38bdf8;">
-                          📋 Project Specifications
-                        </h3>
-                        <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
-                          <tr>
-                            <td style="padding: 6px 0; color: #94a3b8; width: 140px; font-weight: 500;">Service Needed:</td>
-                            <td style="padding: 6px 0;">
-                              <span style="background: rgba(56, 189, 248, 0.15); color: #38bdf8; padding: 4px 10px; border-radius: 6px; font-weight: 600; font-size: 13px; border: 1px solid rgba(56, 189, 248, 0.3);">
-                                {service}
-                              </span>
-                            </td>
-                          </tr>
-                          <tr>
-                            <td style="padding: 6px 0; color: #94a3b8; font-weight: 500;">Estimated Budget:</td>
-                            <td style="padding: 6px 0; color: #34d399; font-weight: 700; font-size: 15px;">{budget}</td>
-                          </tr>
-                          <tr>
-                            <td style="padding: 6px 0; color: #94a3b8; font-weight: 500;">Desired Timeline:</td>
-                            <td style="padding: 6px 0; color: #ffffff;">{timeline}</td>
-                          </tr>
-                          <tr>
-                            <td style="padding: 6px 0; color: #94a3b8; font-weight: 500;">Preferred Contact:</td>
-                            <td style="padding: 6px 0; color: #ffffff;">{contact_method}</td>
-                          </tr>
-                        </table>
-                      </div>
-
-                      <!-- Project Goals & Requirements Box -->
-                      <div style="background: #0a0f1d; border-radius: 10px; border: 1px solid #1e293b; border-left: 4px solid #2563eb; padding: 18px 20px; margin-bottom: 28px;">
-                        <h3 style="margin: 0 0 10px 0; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #94a3b8;">
-                          🎯 Project Description &amp; Requirements
-                        </h3>
-                        <div style="color: #f1f5f9; font-size: 14.5px; line-height: 1.7; white-space: pre-wrap; font-family: inherit;">
-{project_desc}
-                        </div>
-                      </div>
-
-                      <!-- Action Buttons -->
-                      <div style="text-align: center; padding-top: 5px;">
-                        <a href="mailto:{email_address}?subject=Re:%20Novus%20Digital%20Quote%20Request%20-%20{urllib.parse.quote(service)}" style="display: inline-block; padding: 13px 26px; background: linear-gradient(135deg, #2563eb, #38bdf8); color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 700; font-size: 14px; box-shadow: 0 4px 15px rgba(37, 99, 235, 0.4);">
-                          ✉️ Click to Reply to {full_name}
-                        </a>
-                      </div>
-
-                    </div>
-
-                    <!-- Footer -->
-                    <div style="background: #0a0f1d; border-top: 1px solid #1e293b; padding: 16px 28px; font-size: 12px; color: #64748b; text-align: center;">
-                      Transmitted securely to {recipient} &bull; Novus Digital Web Application &bull; {timestamp}
-                    </div>
-
-                  </div>
-                </body>
-                </html>
-                """
-                msg.attach(MIMEText(html_body, "html", "utf-8"))
-
-                with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
-                    server.starttls()
-                    server.login(smtp_user, smtp_pass)
-                    server.send_message(msg)
-                
-                smtp_sent = True
-                smtp_message = f"Delivered live to {recipient}"
-                print(f"✅ [EMAIL DELIVERED] Real email successfully sent to {recipient} via {smtp_host}!")
-            except Exception as e:
-                smtp_message = f"SMTP error: {str(e)}"
-                print(f"❌ [SMTP ERROR] Could not deliver email via {smtp_host}: {e}")
+            # Update status in leads.json
+            lead_record["admin_email_sent"] = admin_sent
+            lead_record["customer_email_sent"] = customer_sent
+            lead_record["status"] = "SENT" if (admin_sent and customer_sent) else ("PARTIAL" if (admin_sent or customer_sent) else "FAILED_SMTP")
+            with open(LEADS_FILE, "w", encoding="utf-8") as f:
+                json.dump(leads_list, f, indent=2)
         else:
-            print(f"ℹ️ [SMTP NOTICE] Real internet delivery to {recipient} is waiting for GMAIL_APP_PASSWORD in .env.")
-            print(f"   (See .env.example for 3-step setup)")
+            print(f"ℹ️ [SMTP NOTICE] Live SMTP delivery is waiting for GMAIL_APP_PASSWORD in .env.")
+            print(f"   Inquiry stored in {LEADS_FILE} and outbox logged in {OUTBOX_LOG}.")
 
-        # Return success response
+        # 13. Send JSON Response
+        response_message = f"Thank you, {clean_full_name}! Your project inquiry has been received. Our team will review your requirements and respond within 24 hours."
+
         self.send_json_response(
             True,
-            f"Quote request logged for {recipient}! We will get back to you within 24 hours.",
+            response_message,
             200,
             extra={
-                "recipient": recipient,
-                "client_name": full_name,
-                "service": service,
+                "ref_code": ref_code,
                 "timestamp": timestamp,
-                "smtp_dispatched": smtp_sent,
-                "smtp_note": smtp_message or "Saved locally; configure .env for live Gmail delivery",
-                "outbox_log": "leads_outbox.log"
+                "client_name": clean_full_name,
+                "recipient": admin_recipient,
+                "admin_email_sent": admin_sent,
+                "customer_email_sent": customer_sent,
+                "admin_note": "Delivered to admin" if admin_sent else (admin_error or "Logged locally (SMTP app password pending in .env)"),
+                "customer_note": "Delivered to client" if customer_sent else (customer_error or "Logged locally (SMTP app password pending in .env)")
             }
         )
 
     def send_json_response(self, success, message, status_code=200, extra=None):
+        """Helper to write standard JSON response with proper headers."""
         response_data = {
             "success": success,
             "message": message
@@ -440,7 +827,6 @@ PROJECT DESCRIPTION & REQUIREMENTS:
             "verified": True
         }
 
-        # Newest first
         testimonials.insert(0, new_record)
         with open(TESTIMONIALS_FILE, "w", encoding="utf-8") as f:
             json.dump(testimonials, f, indent=2)
@@ -516,15 +902,16 @@ def run():
         print(f"❌ Failed to bind to any port between {PORT} and {port}.")
         sys.exit(1)
 
+    cfg = get_config()
     with httpd:
         print(f"============================================================")
-        print(f"🚀 Novus Digital Modern Server running at:")
-        print(f"   Website:    http://localhost:{port}")
-        print(f"   Quote API:  http://localhost:{port}/api/send-quote")
-        print(f"   Recipient:  {RECIPIENT_EMAIL}")
-        print(f"   Outbox Log: {OUTBOX_LOG}")
-        if GMAIL_APP_PASSWORD:
-            print(f"   SMTP Status: ✅ Live Gmail Delivery Active ({GMAIL_USER})")
+        print(f"🚀 NovusDigital Modern Server running at:")
+        print(f"   Website:     http://localhost:{port}")
+        print(f"   Quote API:   http://localhost:{port}/api/send-quote")
+        print(f"   Admin Email: {cfg['admin_email']}")
+        print(f"   Outbox Log:  {OUTBOX_LOG}")
+        if cfg["smtp_pass"]:
+            print(f"   SMTP Status: ✅ Live SMTP Delivery Active ({cfg['smtp_user']})")
         else:
             print(f"   SMTP Status: ℹ️ Ready (Set GMAIL_APP_PASSWORD in .env to send real emails)")
         print(f"============================================================")
